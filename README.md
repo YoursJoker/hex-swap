@@ -8,7 +8,7 @@
 
 ## 换人效果
 
-以下两张截图取自 **v1.0.1 实际窗口的离线演示模式**，使用模拟英雄数据。点击任一图片可查看原图。
+以下为 v1.0.1 的程序截图，使用模拟英雄数据。点击图片可查看原图。
 
 | 换人前 · 当前英雄为阿狸 | 换人后 · 当前英雄为伊泽瑞尔 |
 | :---: | :---: |
@@ -40,16 +40,6 @@
 3. 在 LOL 客户端中选择初始英雄。候补席有英雄后，点击 HexSwap 中想换的头像。
 4. 查看左上角的当前英雄和底部操作记录。若提示「未确认换到」，请回到游戏客户端核对。
 
-### 离线试用
-
-在 EXE 所在文件夹打开 PowerShell，运行以下命令即可体验上图的换人流程。演示模式不会连接游戏，也不会修改正式设置。
-
-```powershell
-.\HexSwap.exe --demo
-```
-
-已克隆仓库的用户也可以直接双击 [Demo.cmd](Demo.cmd)。正式运行可使用仓库内的 [dist/HexSwap.exe](dist/HexSwap.exe)。
-
 ## 连接排障
 
 | 窗口提示 | 处理方法 |
@@ -79,30 +69,3 @@ HexSwap 通过 Windows WMI 查询当前会话中的 `LeagueClientUx`，必要时
 | --- | --- |
 | `%LOCALAPPDATA%\HexSwap\settings.json` | 保存两个模式的自动接受开关和窗口置顶状态 |
 | `%LOCALAPPDATA%\HexSwap\heroes\` | 缓存英雄名称和头像。同步失败时优先读取缓存，再使用内置资料 |
-
-## 构建与验证
-
-项目使用 C#、WPF 和 .NET Framework 4.8。在仓库根目录打开 Windows PowerShell，运行以下命令。
-
-```powershell
-.\build.ps1 -Test
-```
-
-脚本调用系统的 64 位 .NET Framework 编译器，将单文件程序写入 `dist\HexSwap.exe`，并运行逻辑和窗口测试。测试截图保存在 `output\`。仅构建时可去掉 `-Test`。
-
-<details>
-<summary>客户端诊断、模拟接口测试和内置资源更新</summary>
-
-| 命令 | 作用 |
-| --- | --- |
-| `.\output\Tests.exe --probe` | 只读检查客户端阶段。返回 -1 表示未启动，-2 表示多个客户端，-3 表示无法读取启动参数，-4 表示缺少连接信息。 |
-| `node test/fixture.js` | 用本机 HTTPS 模拟服务验证英雄资料、自动接受和换人请求。需要 Node.js 和 OpenSSL，可在命令末尾传入 `openssl.exe` 的完整路径。 |
-| `node scripts/assets.js 16.24.1` | 从 [Data Dragon](https://developer.riotgames.com/docs/lol#data-dragon) 更新打包用的备用资料，需要 Node.js 和 curl.exe。日常运行和自动同步不依赖这一步。 |
-
-</details>
-
-## 参考与声明
-
-换人流程参考 [tiantong007/LOL-champion-swapper](https://github.com/tiantong007/LOL-champion-swapper)。支持的 [Riot 队列](https://static.developer.riotgames.com/docs/lol/queues.json) 为海克斯大乱斗（2400）和普通大乱斗（450）。
-
-HexSwap is not endorsed by Riot Games and does not reflect the views or opinions of Riot Games or anyone officially involved in producing or managing Riot Games properties. Riot Games and all associated properties are trademarks or registered trademarks of Riot Games, Inc.
