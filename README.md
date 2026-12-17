@@ -2,11 +2,11 @@
 
 Windows 桌面工具，参考 [tiantong007/LOL-champion-swapper](https://github.com/tiantong007/LOL-champion-swapper) 的点击换人流程，使用 C#、WPF、.NET Framework 4.8 实现。运行时只需 `dist\HexSwap.exe`。
 
-可从 [最新发行版](https://github.com/YoursJoker/hex-swap/releases/latest) 下载 `HexSwap.exe` 和 SHA-256 校验文件。也可以直接运行仓库里的 [dist/HexSwap.exe](dist/HexSwap.exe)。
+可从 [最新发行版](https://github.com/YoursJoker/hex-swap/releases/latest) 下载 `HexSwap.exe`，也可以直接运行仓库里的 [dist/HexSwap.exe](dist/HexSwap.exe)。在已安装 .NET Framework 4.8 或更高版本的 Windows 上，双击即可运行，无需安装 HexSwap。图标和备用英雄资料均已嵌入 EXE，`SHA256SUMS.txt` 仅供校验。
 
 ## 快速使用
 
-1. 双击项目中的 `Demo.cmd` 可先离线试用。演示模式使用模拟英雄，不连接客户端，不修改正式设置。
+1. 离线试用时，在 EXE 所在目录的 PowerShell 中运行 `.\HexSwap.exe --demo`，或双击源码目录中的 `Demo.cmd`。演示模式使用模拟英雄，不连接客户端，不修改正式设置。
 2. 实际使用时，登录英雄联盟，双击 `dist\HexSwap.exe`。留意标题栏的连接状态。
 3. 检查两个自动接受开关。**海克斯大乱斗默认开启，普通大乱斗默认关闭。** 每次修改立即生效，保存在本机 `%LOCALAPPDATA%\HexSwap\settings.json`。
 4. 在游戏中完成初选，点击工具候补席中的英雄头像即可请求交换。工具会再次读取当前英雄确认结果。交换受冷却、英雄可用性、队友操作和服务器规则影响。

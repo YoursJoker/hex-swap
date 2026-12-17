@@ -4,6 +4,7 @@ Set-Location $PSScriptRoot
 $fx = Join-Path $env:windir 'Microsoft.NET\Framework64\v4.0.30319'
 $csc = Join-Path $fx 'csc.exe'
 New-Item -ItemType Directory -Force -Path output,dist | Out-Null
+& .\scripts\New-AppIcon.ps1 -Destination "$PSScriptRoot\output\HexSwap.ico"
 $common = @('/nologo','/utf8output','/codepage:65001','/optimize+','/platform:anycpu',
   '/r:System.Management.dll','/r:System.Web.Extensions.dll','/r:System.Net.Http.dll',
   'src\Client.cs','src\Engine.cs','src\Demo.cs')
@@ -24,7 +25,7 @@ try {
     }
 } finally { $writer.Close() }
 $wpf = @('PresentationCore','PresentationFramework','WindowsBase') | ForEach-Object { "/r:$fx\WPF\$_.dll" }
-$wpf += 'src\HeroCatalog.cs'
+$wpf += @('src\HeroCatalog.cs','/win32icon:output\HexSwap.ico')
 & $csc /target:winexe /out:dist\HexSwap.exe @common @wpf /r:System.Xaml.dll /resource:output\Heroes.resources,Heroes.resources /resource:src\Main.xaml,Main.xaml src\App.cs
 if ($LASTEXITCODE) { throw 'App compilation failed' }
 Get-Item dist\HexSwap.exe | Format-Table FullName,Length
