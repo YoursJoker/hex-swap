@@ -1,0 +1,283 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-17T23:06:55Z",
+  "title": "Design System: 海克斯秒换",
+  "extensions": {
+    "colorMeta": {
+      "mint": {
+        "role": "primary",
+        "displayName": "薄荷绿",
+        "tonalRamp": [
+          "oklch(15% 0.0548 180.6)",
+          "oklch(26% 0.0880 180.6)",
+          "oklch(38% 0.1122 180.6)",
+          "oklch(49% 0.1207 180.6)",
+          "oklch(61% 0.1136 180.6)",
+          "oklch(72% 0.0930 180.6)",
+          "oklch(84% 0.0582 180.6)",
+          "oklch(95% 0.0189 180.6)"
+        ]
+      },
+      "gold": {
+        "role": "secondary",
+        "displayName": "琥珀金",
+        "tonalRamp": [
+          "oklch(15% 0.0410 75.9)",
+          "oklch(26% 0.0658 75.9)",
+          "oklch(38% 0.0840 75.9)",
+          "oklch(49% 0.0902 75.9)",
+          "oklch(61% 0.0850 75.9)",
+          "oklch(72% 0.0696 75.9)",
+          "oklch(84% 0.0435 75.9)",
+          "oklch(95% 0.0141 75.9)"
+        ]
+      },
+      "field": {
+        "role": "neutral",
+        "displayName": "蓝黑底",
+        "tonalRamp": [
+          "oklch(15% 0.0098 251.8)",
+          "oklch(26% 0.0158 251.8)",
+          "oklch(38% 0.0201 251.8)",
+          "oklch(49% 0.0217 251.8)",
+          "oklch(61% 0.0204 251.8)",
+          "oklch(72% 0.0167 251.8)",
+          "oklch(84% 0.0104 251.8)",
+          "oklch(95% 0.0034 251.8)"
+        ]
+      },
+      "summary": {
+        "role": "neutral",
+        "displayName": "深海蓝",
+        "tonalRamp": [
+          "oklch(15% 0.0133 247.1)",
+          "oklch(26% 0.0213 247.1)",
+          "oklch(38% 0.0271 247.1)",
+          "oklch(49% 0.0292 247.1)",
+          "oklch(61% 0.0275 247.1)",
+          "oklch(72% 0.0225 247.1)",
+          "oklch(84% 0.0141 247.1)",
+          "oklch(95% 0.0046 247.1)"
+        ]
+      },
+      "history": {
+        "role": "neutral",
+        "displayName": "夜蓝",
+        "tonalRamp": [
+          "oklch(15% 0.0121 249.1)",
+          "oklch(26% 0.0195 249.1)",
+          "oklch(38% 0.0248 249.1)",
+          "oklch(49% 0.0267 249.1)",
+          "oklch(61% 0.0251 249.1)",
+          "oklch(72% 0.0206 249.1)",
+          "oklch(84% 0.0129 249.1)",
+          "oklch(95% 0.0042 249.1)"
+        ]
+      },
+      "divider": {
+        "role": "neutral",
+        "displayName": "蓝灰分隔线",
+        "tonalRamp": [
+          "oklch(15% 0.0147 245.3)",
+          "oklch(26% 0.0236 245.3)",
+          "oklch(38% 0.0300 245.3)",
+          "oklch(49% 0.0323 245.3)",
+          "oklch(61% 0.0304 245.3)",
+          "oklch(72% 0.0249 245.3)",
+          "oklch(84% 0.0156 245.3)",
+          "oklch(95% 0.0051 245.3)"
+        ]
+      },
+      "ink": {
+        "role": "neutral",
+        "displayName": "霜白",
+        "tonalRamp": [
+          "oklch(15% 0.0053 239.9)",
+          "oklch(26% 0.0086 239.9)",
+          "oklch(38% 0.0109 239.9)",
+          "oklch(49% 0.0117 239.9)",
+          "oklch(61% 0.0110 239.9)",
+          "oklch(72% 0.0090 239.9)",
+          "oklch(84% 0.0057 239.9)",
+          "oklch(95% 0.0018 239.9)"
+        ]
+      },
+      "dim": {
+        "role": "neutral",
+        "displayName": "雾蓝",
+        "tonalRamp": [
+          "oklch(15% 0.0155 245.4)",
+          "oklch(26% 0.0248 245.4)",
+          "oklch(38% 0.0317 245.4)",
+          "oklch(49% 0.0340 245.4)",
+          "oklch(61% 0.0320 245.4)",
+          "oklch(72% 0.0262 245.4)",
+          "oklch(84% 0.0164 245.4)",
+          "oklch(95% 0.0053 245.4)"
+        ]
+      },
+      "white": {
+        "role": "neutral",
+        "displayName": "纯白",
+        "tonalRamp": [
+          "oklch(15% 0.0000 0.0)",
+          "oklch(26% 0.0000 0.0)",
+          "oklch(38% 0.0000 0.0)",
+          "oklch(49% 0.0000 0.0)",
+          "oklch(61% 0.0000 0.0)",
+          "oklch(72% 0.0000 0.0)",
+          "oklch(84% 0.0000 0.0)",
+          "oklch(95% 0.0000 0.0)"
+        ]
+      },
+      "hover": {
+        "role": "neutral",
+        "displayName": "青灰悬停色",
+        "tonalRamp": [
+          "oklch(15% 0.0180 243.6)",
+          "oklch(26% 0.0290 243.6)",
+          "oklch(38% 0.0370 243.6)",
+          "oklch(49% 0.0397 243.6)",
+          "oklch(61% 0.0374 243.6)",
+          "oklch(72% 0.0306 243.6)",
+          "oklch(84% 0.0191 243.6)",
+          "oklch(95% 0.0062 243.6)"
+        ]
+      },
+      "pressed": {
+        "role": "neutral",
+        "displayName": "青灰按压色",
+        "tonalRamp": [
+          "oklch(15% 0.0207 236.5)",
+          "oklch(26% 0.0332 236.5)",
+          "oklch(38% 0.0424 236.5)",
+          "oklch(49% 0.0456 236.5)",
+          "oklch(61% 0.0429 236.5)",
+          "oklch(72% 0.0351 236.5)",
+          "oklch(84% 0.0220 236.5)",
+          "oklch(95% 0.0071 236.5)"
+        ]
+      },
+      "track": {
+        "role": "neutral",
+        "displayName": "灰蓝滑轨",
+        "tonalRamp": [
+          "oklch(15% 0.0193 247.5)",
+          "oklch(26% 0.0311 247.5)",
+          "oklch(38% 0.0396 247.5)",
+          "oklch(49% 0.0426 247.5)",
+          "oklch(61% 0.0401 247.5)",
+          "oklch(72% 0.0328 247.5)",
+          "oklch(84% 0.0205 247.5)",
+          "oklch(95% 0.0067 247.5)"
+        ]
+      },
+      "thumb": {
+        "role": "neutral",
+        "displayName": "深绿滑块",
+        "tonalRamp": [
+          "oklch(15% 0.0187 182.6)",
+          "oklch(26% 0.0301 182.6)",
+          "oklch(38% 0.0384 182.6)",
+          "oklch(49% 0.0412 182.6)",
+          "oklch(61% 0.0388 182.6)",
+          "oklch(72% 0.0318 182.6)",
+          "oklch(84% 0.0199 182.6)",
+          "oklch(95% 0.0065 182.6)"
+        ]
+      }
+    },
+    "typographyMeta": {
+      "title": {
+        "displayName": "当前英雄",
+        "purpose": "当前英雄或阶段"
+      },
+      "title-long": {
+        "displayName": "超过六个字符的标题",
+        "purpose": "超过六个字符的标题"
+      },
+      "window": {
+        "displayName": "窗口名",
+        "purpose": "窗口名"
+      },
+      "section": {
+        "displayName": "候补席",
+        "purpose": "候补席、数量和空状态标题"
+      },
+      "body": {
+        "displayName": "开关标签",
+        "purpose": "开关标签"
+      },
+      "label": {
+        "displayName": "英雄名称",
+        "purpose": "英雄名称、状态、提示与记录"
+      }
+    }
+  },
+  "components": [
+    {
+      "name": "窗口置顶",
+      "kind": "button",
+      "refersTo": "window-button",
+      "description": "置顶后图钉变为薄荷绿。",
+      "html": "<div class=\"ds-surface\"><button class=\"ds-button\" aria-label=\"窗口置顶\" aria-pressed=\"false\"><svg width=\"20\" height=\"20\" viewBox=\"-1 -1 20 20\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linejoin=\"round\"><path transform=\"rotate(35 9 8.5)\" d=\"M5 0H15M7 0L5 8 2 11H16L13 8 13 0M9 11V17\"/></svg></button></div>",
+      "css": ".ds-surface{background:#101821;padding:8px;font:12px \"Microsoft YaHei UI\",sans-serif;display:inline-flex;align-items:center;color:#66EAD4}.ds-button{background:transparent;color:#A1B5C7;font:inherit;border:0;border-radius:5px;cursor:pointer;display:grid;place-items:center}.ds-button:hover,.ds-button:focus-visible{background:#2B4051}.ds-button:hover{color:white}.ds-button:active{background:#395668}.ds-button{width:40px;height:34px}.ds-button[aria-pressed=true]{color:#66EAD4}"
+    },
+    {
+      "name": "使用说明",
+      "kind": "button",
+      "refersTo": "help-button",
+      "description": "操作记录右侧的文字按钮。",
+      "html": "<div class=\"ds-surface\"><button class=\"ds-button\">使用说明</button></div>",
+      "css": ".ds-surface{background:#101821;padding:8px;font:12px \"Microsoft YaHei UI\",sans-serif;display:inline-flex;align-items:center;color:#66EAD4}.ds-button{background:transparent;color:#A1B5C7;font:inherit;border:0;border-radius:5px;cursor:pointer;display:grid;place-items:center}.ds-button:hover,.ds-button:focus-visible{background:#2B4051}.ds-button:hover{color:white}.ds-button:active{background:#395668}.ds-surface{background:#121D28}.ds-button{padding:3px 6px}"
+    },
+    {
+      "name": "自动接受",
+      "kind": "input",
+      "refersTo": "switch",
+      "description": "每个队列独立设置。",
+      "html": "<div class=\"ds-surface\"><label class=\"ds-toggle\">海克斯大乱斗<input aria-label=\"海克斯大乱斗自动接受\" type=\"checkbox\" checked></label></div>",
+      "css": ".ds-surface{background:#101821;padding:8px;font:12px \"Microsoft YaHei UI\",sans-serif;display:inline-flex;align-items:center;color:#66EAD4}.ds-surface{background:#16232F}.ds-toggle{width:148px;height:29px;display:flex;align-items:center;justify-content:space-between;font-size:13px;cursor:pointer;color:#EDF5FB}.ds-toggle:hover,.ds-toggle:focus-within{color:#66EAD4}.ds-toggle input{appearance:none;cursor:pointer;margin:0;background:#53697E;width:34px;height:18px;border-radius:9px}.ds-toggle input:focus-visible{outline:1px solid #66EAD4;outline-offset:2px}.ds-toggle input:checked{background:#66EAD4}.ds-toggle input:before{content:'';display:block;width:12px;height:12px;border-radius:50%;margin:3px;background:white}.ds-toggle input:checked:before{background:#10332E;transform:translateX(16px)}"
+    },
+    {
+      "name": "连接状态",
+      "kind": "custom",
+      "refersTo": "connection",
+      "description": "连接圆点与状态文字同色。",
+      "html": "<div class=\"ds-surface\"><span class=\"ds-light\"></span>已连接</div>",
+      "css": ".ds-surface{background:#101821;padding:8px;font:12px \"Microsoft YaHei UI\",sans-serif;display:inline-flex;align-items:center;color:#66EAD4}.ds-light{width:6px;height:6px;background:currentColor;margin-right:6px;border-radius:50%}"
+    },
+    {
+      "name": "操作记录",
+      "kind": "custom",
+      "refersTo": "log-row",
+      "description": "最新结果置顶。",
+      "html": "<div class=\"ds-surface\"><time class=\"ds-time\">07:04:29</time>演示模式，不会操作客户端</div>",
+      "css": ".ds-surface{background:#101821;padding:8px;font:12px \"Microsoft YaHei UI\",sans-serif;display:inline-flex;align-items:center;color:#66EAD4}.ds-surface{height:26px;background:#121D28}.ds-time{width:68px;color:#A1B5C7}"
+    }
+  ],
+  "narrative": {
+    "northStar": "五列候补席",
+    "overview": "深色小窗贴近游戏画面，玩家凭头像定位英雄，再用中文名称确认。当前英雄与候补使用不同的轮廓，扫一眼就能区分。\n\n连接状态、操作提示和最新结果各有固定位置。更换英雄时，反馈留在原处。",
+    "keyCharacteristics": [
+      "圆形当前头像与五列方形候补头像",
+      "薄荷绿标记启用和连接，琥珀金标记当前头像与需要留意的信息",
+      "中文短标签和按时间倒序排列的记录"
+    ],
+    "rules": [
+      {
+        "name": "The Status Rule",
+        "body": "连接圆点与状态文字同色，开关位置随颜色一起改变。",
+        "section": "colors"
+      }
+    ],
+    "dos": [
+      "Do 同时保留英雄头像、中文名称和换人按钮的辅助功能名称。",
+      "Do 在候补席标题旁显示数量和当前操作提示。"
+    ],
+    "donts": [
+      "Don't 仅用颜色表示连接或开关状态。",
+      "Don't 在等待客户端确认时继续接受换人点击。"
+    ]
+  }
+}

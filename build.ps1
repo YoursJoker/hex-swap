@@ -1,0 +1,36 @@
+param([switch]$Test)
+$ErrorActionPreference='Stop'
+Set-Location $PSScriptRoot
+$fx = Join-Path $env:windir 'Microsoft.NET\Framework64\v4.0.30319'
+$csc = Join-Path $fx 'csc.exe'
+New-Item -ItemType Directory -Force -Path output,dist | Out-Null
+$common = @('/nologo','/utf8output','/codepage:65001','/optimize+','/platform:anycpu',
+  '/r:System.Management.dll','/r:System.Web.Extensions.dll','/r:System.Net.Http.dll',
+  'src\Client.cs','src\Engine.cs','src\Demo.cs')
+if ($Test) {
+    & $csc /target:exe /out:output\Tests.exe @common test\Tests.cs
+    if ($LASTEXITCODE) { throw 'Test compilation failed' }
+    & .\output\Tests.exe
+    if ($LASTEXITCODE) { throw 'Tests failed' }
+}
+$catalog = Get-Content -Raw -Encoding UTF8 champions.json | ConvertFrom-Json
+$writer = New-Object System.Resources.ResourceWriter (Join-Path $PSScriptRoot output\Heroes.resources)
+try {
+    foreach ($hero in $catalog.names.PSObject.Properties) {
+        $id = $hero.Name
+        $writer.AddResource("n$id", [string]$hero.Value.name)
+        $writer.AddResource("t$id", [string]$hero.Value.title)
+        $writer.AddResource("p$id", [IO.File]::ReadAllBytes("$PSScriptRoot\ui\icons\$id.png"))
+    }
+} finally { $writer.Close() }
+$wpf = @('PresentationCore','PresentationFramework','WindowsBase') | ForEach-Object { "/r:$fx\WPF\$_.dll" }
+$wpf += 'src\HeroCatalog.cs'
+& $csc /target:winexe /out:dist\HexSwap.exe @common @wpf /r:System.Xaml.dll /resource:output\Heroes.resources,Heroes.resources /resource:src\Main.xaml,Main.xaml src\App.cs
+if ($LASTEXITCODE) { throw 'App compilation failed' }
+Get-Item dist\HexSwap.exe | Format-Table FullName,Length
+if ($Test) {
+    & $csc /target:exe /main:WindowTests /out:output\WindowTests.exe @common @wpf "/r:$fx\WPF\UIAutomationProvider.dll" "/r:$fx\WPF\UIAutomationTypes.dll" /r:System.Xaml.dll /resource:output\Heroes.resources,Heroes.resources /resource:src\Main.xaml,Main.xaml src\App.cs test\WindowTests.cs
+    if ($LASTEXITCODE) { throw 'Window test compilation failed' }
+    & .\output\WindowTests.exe
+    if ($LASTEXITCODE) { throw 'Window tests failed' }
+}

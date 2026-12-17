@@ -1,0 +1,137 @@
+---
+name: 海克斯秒换
+description: 在 Windows 小窗中查看候补英雄、交换英雄和设置自动接受。
+colors:
+  mint: "#66EAD4"
+  gold: "#F2C88C"
+  field: "#101821"
+  summary: "#16232F"
+  history: "#121D28"
+  divider: "#2B3B49"
+  ink: "#EDF5FB"
+  dim: "#A1B5C7"
+  white: "#FFFFFF"
+  hover: "#2B4051"
+  pressed: "#395668"
+  track: "#53697E"
+  thumb: "#10332E"
+typography:
+  title:
+    fontFamily: "Microsoft YaHei UI"
+    fontSize: "20px"
+    fontWeight: 700
+  title-long:
+    fontFamily: "Microsoft YaHei UI"
+    fontSize: "16px"
+    fontWeight: 700
+  window:
+    fontFamily: "Microsoft YaHei UI"
+    fontSize: "15px"
+    fontWeight: 700
+  section:
+    fontFamily: "Microsoft YaHei UI"
+    fontSize: "14px"
+    fontWeight: 700
+  body:
+    fontFamily: "Microsoft YaHei UI"
+    fontSize: "13px"
+    fontWeight: 400
+  label:
+    fontFamily: "Microsoft YaHei UI"
+    fontSize: "12px"
+    fontWeight: 400
+rounded:
+  button: "5px"
+  portrait: "7px"
+  switch: "9px"
+spacing:
+  tight: "4px"
+  caption: "6px"
+  inset: "21px"
+components:
+  window-button:
+    width: "40px"
+    height: "34px"
+    rounded: "{rounded.button}"
+    textColor: "{colors.dim}"
+  button-hover:
+    backgroundColor: "{colors.hover}"
+    textColor: "{colors.white}"
+  button-pressed:
+    backgroundColor: "{colors.pressed}"
+  help-button:
+    rounded: "{rounded.button}"
+    padding: "3px 6px"
+    textColor: "{colors.dim}"
+    typography: "{typography.label}"
+  switch:
+    width: "34px"
+    height: "18px"
+    rounded: "{rounded.switch}"
+    backgroundColor: "{colors.track}"
+  switch-on:
+    backgroundColor: "{colors.mint}"
+  connection:
+    typography: "{typography.label}"
+    textColor: "{colors.mint}"
+  bench-portrait:
+    size: "62px"
+    rounded: "{rounded.portrait}"
+  log-row:
+    height: "26px"
+    typography: "{typography.label}"
+    textColor: "{colors.mint}"
+  log-row-error:
+    textColor: "{colors.gold}"
+---
+
+# Design System: 海克斯秒换
+
+## Overview
+
+**Creative North Star: "五列候补席"**
+
+深色小窗贴近游戏画面，玩家凭头像定位英雄，再用中文名称确认。当前英雄与候补使用不同的轮廓，扫一眼就能区分。
+
+连接状态、操作提示和最新结果各有固定位置。更换英雄时，反馈留在原处。
+
+**Key Characteristics:**
+- 圆形当前头像与五列方形候补头像
+- 薄荷绿标记启用和连接，琥珀金标记当前头像与需要留意的信息
+- 中文短标签和按时间倒序排列的记录
+
+## Colors
+
+薄荷绿也用于交换箭头、候补数量和普通记录。连接中、未连接及错误记录使用琥珀金。霜白承载正文，雾蓝用于队列、时间戳和说明，候补名称使用纯白。
+
+**The Status Rule.** 连接圆点与状态文字同色，开关位置随颜色一起改变。
+
+## Typography
+
+统一使用 Microsoft YaHei UI。当前英雄名超过六个字符时由 20 缩至 16，允许换行。候补名称在 80 宽度内居中，过长时以省略号收尾，悬停显示完整名称和称号。
+
+## Layout
+
+尺寸按 WPF 设备无关单位记录，令牌中的 px 对应同数值的 DIP。窗口固定为 466 × 528，启动时若工作区不足则等比缩小。标题栏、英雄与开关区、操作记录区高度分别为 46、118、103，候补席占余下空间。候补席和记录区分别纵向滚动。
+
+## Elevation & Depth
+
+蓝黑底上用深海蓝衬托当前英雄和设置，夜蓝承载操作记录。水平分隔线宽 1，内部区域无投影。
+
+## Shapes
+
+英雄头像来自 Riot Data Dragon 16.24.1（`ui/icons`）。当前英雄使用直径 64 的圆环，头像内缩 4。候补头像用小圆角正方形。标题栏图标用 1.5 宽的线条绘制。交换标志在标题栏和空状态中重复出现。
+
+## Components
+
+- **窗口操作** 按钮默认透明。悬停和键盘聚焦共用底色，按下时底色变亮。置顶后图钉变为薄荷绿。
+- **自动接受** 每个队列独占一行（高 29）。关闭时白色圆点靠左，开启时深绿色圆点靠右。悬停或键盘聚焦时标签变为薄荷绿。
+- **候补席** 五列等宽，每个按钮高 93，名称与头像间距为 4。尚未初选或正在交换时禁用整个网格，透明度降至 62%。空席时居中提示原因和下一步。
+- **操作记录** 时间列宽 68，最新结果置顶，最多保留 30 条。使用说明通过系统对话框打开。
+
+## Do's and Don'ts
+
+- **Do** 同时保留英雄头像、中文名称和换人按钮的辅助功能名称。
+- **Do** 在候补席标题旁显示数量和当前操作提示。
+- **Don't** 仅用颜色表示连接或开关状态。
+- **Don't** 在等待客户端确认时继续接受换人点击。

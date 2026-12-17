@@ -1,0 +1,9 @@
+node_modules/
+dist/*
+!dist/HexSwap.exe
+output/
+*.log
+settings.json
+.env
+.env.*
+.impeccable/hook.cache.json
