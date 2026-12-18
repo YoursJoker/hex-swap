@@ -142,11 +142,11 @@
      </StackPanel>
      <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
       <CheckBox x:Name="DelaySwap" Content="延迟换人" FontSize="12" Width="94" Height="24" VerticalAlignment="Center"
-       AutomationProperties.Name="延迟换人" ToolTip="开启：新上架英雄满 3 秒冷却后随机延迟换人（默认）&#10;关闭：点击后立即发起换人"/>
+       AutomationProperties.Name="延迟换人" ToolTip="首批候补英雄在全队完成初选后统一冷却 3 秒。&#10;冷却结束后点击立即换人。提前预约才有附加延迟。"/>
       <StackPanel x:Name="DelayRange" Orientation="Horizontal" VerticalAlignment="Center" Margin="10,0,0,0">
-       <TextBox x:Name="DelayMin" Text="120" AutomationProperties.Name="最小附加延迟（毫秒）" ToolTip="满 3 秒冷却后的最小附加延迟（0~1000 毫秒）"/>
+       <TextBox x:Name="DelayMin" Text="120" AutomationProperties.Name="最小附加延迟（毫秒）" ToolTip="提前预约的最小附加延迟（0~1000 毫秒）"/>
        <TextBlock Text="~" Margin="4,0" Foreground="{StaticResource Dim}" FontSize="12" VerticalAlignment="Center"/>
-       <TextBox x:Name="DelayMax" Text="200" AutomationProperties.Name="最大附加延迟（毫秒）" ToolTip="满 3 秒冷却后的最大附加延迟（0~1000 毫秒）"/>
+       <TextBox x:Name="DelayMax" Text="200" AutomationProperties.Name="最大附加延迟（毫秒）" ToolTip="提前预约的最大附加延迟（0~1000 毫秒）"/>
        <TextBlock Text="ms" Margin="4,0,0,0" Foreground="{StaticResource Dim}" FontSize="11" VerticalAlignment="Center"/>
       </StackPanel>
      </StackPanel>

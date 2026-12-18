@@ -210,7 +210,9 @@ class Tests : Demo
         // Ignored opcode + ignored sub-URI + fragmented ChampSelect + fragmented Flow + Delete Ready + Close
         sock.EnqueueText("[0,\"welcome\"]", 5);
         sock.EnqueueText("[8,\"OnJsonApiEvent_lol-champ-select_v1_session\",{\"uri\":\"/lol-champ-select/v1/session/timer\",\"eventType\":\"Update\",\"data\":{\"adjustedTimeLeftInPhase\":10000}}]", 17);
-        sock.EnqueueText("[8,\"OnJsonApiEvent_lol-champ-select_v1_session\",{\"uri\":\"/lol-champ-select/v1/session\",\"eventType\":\"Update\",\"data\":{\"localPlayerCellId\":1,\"benchEnabled\":true,\"myTeam\":[{\"cellId\":1,\"championId\":103}],\"benchChampions\":[{\"championId\":81},{\"championId\":222}]}}]", 13);
+        sock.EnqueueText("[8,\"OnJsonApiEvent_lol-champ-select_v1_session\",{\"uri\":\"/lol-champ-select/v1/session\",\"eventType\":\"Update\",\"data\":{\"localPlayerCellId\":1,\"benchEnabled\":true,\"myTeam\":[{\"cellId\":1,\"championId\":103}]," +
+            "\"actions\":[[{\"actorCellId\":1,\"type\":\"pick\",\"completed\":false,\"isAllyAction\":true}]]," +
+            "\"benchChampions\":[{\"championId\":81},{\"championId\":222}]}}]", 13);
         sock.EnqueueText("[8,\"OnJsonApiEvent_lol-gameflow_v1_session\",{\"uri\":\"/lol-gameflow/v1/session\",\"eventType\":\"Update\",\"data\":{\"phase\":\"InProgress\",\"gameData\":{\"queue\":{\"id\":2400}}}}]", 11);
         sock.EnqueueText("[8,\"OnJsonApiEvent_lol-matchmaking_v1_ready-check\",{\"uri\":\"/lol-matchmaking/v1/ready-check\",\"eventType\":\"Delete\",\"data\":null}]", 19);
         sock.EnqueueClose();
@@ -221,6 +223,9 @@ class Tests : Demo
             Assert(e1 != null && e1.Kind == EventKind.Select && !e1.Deleted &&
                 e1.Select != null && e1.Select.benchChampions.Length == 2,
                 "WAMP fragmented Select assembled and sub-URI ignored");
+            var pick = e1.Select.actions.Single().Single();
+            Assert(pick.actorCellId == 1 && pick.type == "pick" && pick.completed == false && pick.isAllyAction == true,
+                "fragmented champ select events preserve pick confirmation state");
             var e2 = await stream.Next(CancellationToken.None);
             Assert(e2 != null && e2.Kind == EventKind.Flow && e2.Flow.phase == "InProgress" && e2.Flow.QueueId() == 2400,
                 "WAMP fragmented Flow assembled");
@@ -310,6 +315,77 @@ class Tests : Demo
         }
     }
 
+    async Task TestInitialPicks()
+    {
+        var prefs = new Options { DelaySwap = true, DelayMinMs = 0, DelayMaxMs = 0 };
+        long now = 0;
+        var waits = new List<int>();
+        var gate = new TaskCompletionSource<bool>();
+        Heroes = new[] { 103, 81, 222, 99, 22, 64 };
+        swaps = 0; unavailable = false; failSwap = false; pending = null;
+        Session = new Flow { phase = "Lobby", gameData = new GameData { queue = new QueueInfo { id = 2400 } } };
+        using (var app = new Engine(() => this, prefs))
+        {
+            app.NowMs = () => now;
+            app.DelayAsync = (ms, ct) => { waits.Add(ms); return gate.Task; };
+            await app.Poll();
+            Session.phase = "ChampSelect";
+            app.HandleEvent(new ClientEvent { Kind = EventKind.Flow, Flow = Session });
+            var roster = new Selection {
+                localPlayerCellId = 0, benchEnabled = true,
+                myTeam = new[] { 103, 157, 45, 0, 0 }.Select((id, cell) =>
+                    new Champion { cellId = cell, championId = id }).ToArray()
+            };
+            Action<int> update = count => {
+                roster.benchChampions = Heroes.Skip(1).Take(count).Select(id => new Champion { championId = id }).ToArray();
+                app.HandleEvent(new ClientEvent { Kind = EventKind.Select, Select = roster });
+            };
+            var team = roster.myTeam;
+            roster.myTeam = team.Take(3).ToArray();
+            update(3);
+            Assert(app.WaitingForInitialPicks, "partial roster of three selected champions cannot start cooldown");
+            roster.myTeam = team;
+            update(3);
+            var early = app.Swap(81);
+            Assert(app.Reserved == 81 && swaps == 0 && waits.Count == 0,
+                "even with 0ms extra, initial reservation waits for all teammates before starting timer");
+            now += 4500;
+            roster.myTeam[3].championId = 51;
+            update(4);
+            Assert(!early.IsCompleted && waits.Count == 0 && swaps == 0, "one teammate still choosing after 4.5s");
+            app.CancelReservation();
+            Assert(!await early, "cancel while waiting for picks");
+            var removed = app.Swap(22);
+            update(3);
+            Assert(!await removed && swaps == 0, "removing a target cancels an early reservation");
+            prefs.DelayMinMs = prefs.DelayMaxMs = 175;
+            var reservation = app.Swap(81);
+            now += 2000;
+            roster.myTeam[4].championId = 55;
+            var lastPick = new SelectAction { actorCellId = 4, type = "pick", completed = false };
+            roster.actions = new[] { new[] {
+                lastPick,
+                new SelectAction { actorCellId = 6, type = "pick", completed = false },
+                new SelectAction { actorCellId = 3, type = "ban", completed = false }
+            } };
+            update(4);
+            Assert(app.WaitingForInitialPicks && waits.Count == 0 && swaps == 0,
+                "a visible champion with an unconfirmed ally pick does not start the timer");
+            now += 1000;
+            lastPick.completed = true;
+            update(5);
+            Assert(app.Bench.All(id => app.CooldownRemainingMs(id) == 3000) &&
+                waits.Single() == 3175 && swaps == 0, "last pick starts shared 3s cooldown plus one configured delay");
+            now += 800;
+            update(5);
+            Assert(app.Bench.All(id => app.CooldownRemainingMs(id) == 2200) && waits.Count == 1,
+                "repeated snapshots do not restart initial cooldown");
+            now += 2375;
+            gate.SetResult(true);
+            Assert(await reservation && swaps == 1 && app.Current == 81, "early reservation submits once after shared cooldown");
+        }
+    }
+
     async Task TestBenchCooldownReservationAndThrottle()
     {
         var prefs = new Options { Mayhem = false, DelaySwap = true };
@@ -339,11 +415,18 @@ class Tests : Demo
             };
             app.Log = (msg, err) => logs.Add(msg);
 
-            // 1. First ChampSelect snapshot: heroes already on bench have 0 cooldown
+            // 1. First snapshot already has a complete team. Start a full shared cooldown.
             await app.Poll();
-            Assert(app.CooldownRemainingMs(81) == 0, "initial bench hero has 0ms cooldown");
-            Assert(await app.Swap(81) && app.Current == 81 && app.Bench[0] == 103 && swaps == 1,
-                "initial bench hero swaps immediately");
+            Assert(app.CooldownRemainingMs(81) == 3000, "initial bench hero has 3000ms cooldown");
+            delayGate = new TaskCompletionSource<bool>();
+            var initialSwap = app.Swap(81);
+            Assert(!initialSwap.IsCompleted && app.Reserved == 81 && swaps == 0,
+                "delay mode reserves an initial bench hero before sending a request");
+            Assert(recordedDelays.Single() == 3000 + forcedJitter, "initial bench uses cooldown plus configured delay");
+            delayGate.SetResult(true);
+            Assert(await initialSwap && app.Current == 81 && app.Bench[0] == 103 && swaps == 1,
+                "initial bench hero swaps once after delay");
+            delayGate = null;
 
             // 2. Hero 103 was our previous Current -> 0ms cooldown!
             Assert(app.CooldownRemainingMs(103) == 0, "hero just swapped away by self has 0ms cooldown");
@@ -351,9 +434,11 @@ class Tests : Demo
             // 3. 1000ms client throttle after successful swap
             fakeNow += 999;
             Assert(!await app.Swap(103) && swaps == 1, "swap throttled at 999ms after previous swap");
-            fakeNow += 1; // now 1000ms
+            fakeNow += 1;
+            recordedDelays.Clear();
             Assert(await app.Swap(103) && app.Current == 103 && swaps == 2,
-                "self-dropped hero swaps immediately once 1000ms throttle passes");
+                "self-dropped hero swaps after throttle passes");
+            Assert(recordedDelays.Count == 0, "self-dropped hero with no cooldown swaps immediately");
 
             // 4. 1000ms client throttle after FAILED swap
             fakeNow += 1000;
@@ -471,6 +556,38 @@ class Tests : Demo
             // Verify 1000ms throttle still enforced in immediate mode
             fakeNow += 400;
             Assert(!await app.Swap(81) && swaps == 5, "1000ms throttle enforced in immediate mode");
+
+            // Ready clicks skip the extra delay even when a fixed offset is configured.
+            fakeNow += 5000;
+            prefs.DelaySwap = true;
+            prefs.DelayMinMs = prefs.DelayMaxMs = 800;
+            recordedDelays.Clear();
+            Assert(await app.Swap(55) && app.Reserved == 0 && swaps == 6 && recordedDelays.Count == 0,
+                "hero on bench longer than 3s skips configured 800ms delay");
+
+            Heroes = Heroes.Concat(new[] { 22 }).ToArray();
+            await app.Poll();
+            fakeNow += 2999;
+            delayGate = new TaskCompletionSource<bool>();
+            var almostReady = app.Swap(22);
+            Assert(app.Reserved == 22 && swaps == 6 && recordedDelays.Single() == 801,
+                "at 2999ms a click still waits 1ms plus the configured delay");
+            app.CancelReservation();
+            Assert(!await almostReady && swaps == 6, "can cancel a reservation just before expiry");
+            fakeNow += 1;
+            delayGate = null;
+            recordedDelays.Clear();
+            Assert(await app.Swap(22) && swaps == 7 && app.Reserved == 0 && recordedDelays.Count == 0,
+                "at exactly 3000ms a new click swaps immediately");
+
+            prefs.DelayMinMs = prefs.DelayMaxMs = 0;
+            fakeNow += 1000;
+            Assert(await app.Swap(55) && swaps == 8 && recordedDelays.Count == 0,
+                "zero delay does not wait on a ready hero");
+            Heroes = Heroes.Concat(new[] { 412 }).ToArray();
+            await app.Poll();
+            Assert(await app.Swap(412) && swaps == 9 && recordedDelays.Single() == 3000,
+                "zero extra delay preserves remaining cooldown");
         }
     }
 
@@ -649,6 +766,7 @@ class Tests : Demo
         await TestTlsScope();
         await TestWampFragmentationAndParsing();
         await TestWebSocketEventDrivenAndDegradation();
+        await TestInitialPicks();
         await TestBenchCooldownReservationAndThrottle();
         await TestAutoAcceptHumanDelayAndRevalidation();
     }

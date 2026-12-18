@@ -103,6 +103,25 @@ class WindowTests
         Console.WriteLine("Captured " + name);
     }
     static void Check(bool ok) { if (!ok) throw new Exception("Window check failed"); }
+    static void CheckHit(Window window, FrameworkElement control)
+    {
+        window.UpdateLayout();
+        var point = control.TranslatePoint(new Point(control.ActualWidth/2, control.ActualHeight/2), window);
+        var hit = window.InputHitTest(point) as DependencyObject;
+        if (!control.IsEnabled || hit == null || (control != hit && !control.IsAncestorOf(hit)))
+            throw new Exception("Unreachable control: " + control.Name);
+    }
+    static void UpdateBench(App app, params int[] ids)
+    {
+        app.engine.HandleEvent(new ClientEvent {
+            Kind=EventKind.Select,
+            Select=new Selection {
+                localPlayerCellId=2, benchEnabled=true,
+                myTeam=new[] { new Champion { cellId=2, championId=app.engine.Current } },
+                benchChampions=ids.Select(id => new Champion { championId=id }).ToArray()
+            }
+        });
+    }
     [STAThread]
     static int Main()
     {
@@ -123,21 +142,35 @@ class WindowTests
                 var grid=(UniformGrid)w.FindName("Bench");
                 Check(grid.Children.Count==10 && app.engine.Current==103);
 
-                // Initial bench hero is already ready -> swaps immediately on click
+                // Re-enter selection with a teammate still choosing, then finish via HTTP snapshot.
+                var tip=(TextBlock)w.FindName("Tip");
+                app.engine.HandleEvent(new ClientEvent { Kind=EventKind.Select, Deleted=true });
+                var initial=await new Demo().Select();
+                initial.myTeam[4].championId=0;
+                app.engine.HandleEvent(new ClientEvent { Kind=EventKind.Select, Select=initial });
+                Check(tip.Text.Contains("可点击预约"));
                 var hero=(Button)grid.Children[0];
                 hero.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                Check(app.engine.Reserved==81 && app.engine.Current==103 && tip.Text.Contains("等待全队完成初选"));
+                Capture(w,"initial-pending");
+                var firstWait = System.Diagnostics.Stopwatch.StartNew();
+                await app.engine.Poll();
+                Check(!tip.Text.Contains("等待全队完成初选") && app.engine.Reserved==81);
+                Capture(w,"initial-cooling");
+                while (app.engine.Current==103 && firstWait.ElapsedMilliseconds<5500) await Task.Delay(10);
                 await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
-                Check(app.engine.Current==81);
+                Check(app.engine.Current==81 && firstWait.ElapsedMilliseconds>=3100);
+                Console.WriteLine("PASS initial team cooldown plus click delay " + firstWait.ElapsedMilliseconds + "ms");
                 Capture(w,"swapped");
 
                 var delayBox=(CheckBox)w.FindName("DelaySwap");
                 var delayRange=(StackPanel)w.FindName("DelayRange");
                 var delayMin=(TextBox)w.FindName("DelayMin");
                 var delayMax=(TextBox)w.FindName("DelayMax");
-                var tip=(TextBlock)w.FindName("Tip");
                 Check(delayBox!=null && delayBox.IsChecked==true);
+                CheckHit(w, delayBox);
                 Check(delayRange!=null && delayRange.IsEnabled && delayMin.Text=="120" && delayMax.Text=="200");
-                Check(tip.Text.Contains("延迟模式") && tip.Text.Contains("+120~200ms"));
+                Check(tip.Text.Contains("已就绪立即换") && tip.Text.Contains("+120~200ms"));
                 // Layout check: window size preserved and DelayRange fits inside window bounds without clipping
                 w.UpdateLayout();
                 var rangePos = delayRange.TranslatePoint(new Point(0,0), w);
@@ -184,18 +217,16 @@ class WindowTests
                     using (ct.Register(() => reserveGate.TrySetCanceled()))
                         await reserveGate.Task;
                 };
-                app.engine.HandleEvent(new ClientEvent {
-                    Kind=EventKind.Select,
-                    Select=new Selection {
-                        localPlayerCellId=2, benchEnabled=true,
-                        myTeam=new[] { new Champion { cellId=2, championId=81 } },
-                        benchChampions=new[] { 103, 222, 99, 157, 22, 64, 51, 202, 45, 55 }
-                            .Select(id => new Champion { championId=id }).ToArray()
-                    }
-                });
+                UpdateBench(app,103,222,99,157,22,64,51,202,45,55);
                 await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
                 Check(app.engine.CooldownRemainingMs(55)==3000);
                 var newHeroBtn=(Button)grid.Children[9];
+                CheckHit(w, newHeroBtn);
+                // A different slot can change between mouse-down and mouse-up.
+                UpdateBench(app,103,222,99,157,22,64,51,202,412,55);
+                CheckHit(w, newHeroBtn);
+                if (grid.Children[9] != newHeroBtn || !newHeroBtn.IsLoaded)
+                    throw new Exception("Refreshing a different slot detached the pressed hero");
                 newHeroBtn.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
                 await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
                 Check(app.engine.Reserved==55 && tip.Text.Contains("已预约换为") &&
@@ -205,6 +236,29 @@ class WindowTests
                 newHeroBtn.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
                 await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
                 Check(app.engine.Reserved==0 && tip.Text.Contains("延迟模式"));
+
+                // Use the actual WPF dispatcher and delay timer through to confirmation.
+                // 412 is also available in the demo client's backing roster.
+                app.engine.DelayAsync = Task.Delay;
+                var target=(Button)grid.Children[8];
+                CheckHit(w, target);
+                var elapsed = System.Diagnostics.Stopwatch.StartNew();
+                app.engine.NowMs=() => fakeNow + elapsed.ElapsedMilliseconds;
+                ((IInvokeProvider)new ButtonAutomationPeer(target)).Invoke();
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                Check(app.engine.Reserved==412 && app.engine.Current==81);
+                UpdateBench(app,103,222,99,157,22,64,51,202,412);
+                Check(grid.Children[8]==target && app.engine.Reserved==412);
+                while (app.engine.Current==81 && elapsed.ElapsedMilliseconds<5500) await Task.Delay(25);
+                Check(app.engine.Current==412 && app.engine.Reserved==0 && app.engine.Pending==0);
+                Check(elapsed.ElapsedMilliseconds >= 3150);
+                Console.WriteLine("PASS WPF reservation survived roster updates and completed in " +
+                    elapsed.ElapsedMilliseconds + "ms");
+                fakeNow += 1000;
+                var readyHero=grid.Children.OfType<Button>().Single(button => (int)button.Tag==81);
+                readyHero.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                Check(app.engine.Current==81 && app.engine.Reserved==0 && app.engine.Pending==0);
+                Console.WriteLine("PASS WPF ready hero click bypasses configured reservation delay");
 
                 var aram=(CheckBox)w.FindName("Aram");
                 Check(aram.IsChecked==false && ((CheckBox)w.FindName("Mayhem")).IsChecked==true);

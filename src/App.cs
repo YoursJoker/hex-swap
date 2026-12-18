@@ -15,8 +15,8 @@ using Path = System.IO.Path;
 
 [assembly: AssemblyTitle("海克斯秒换")]
 [assembly: AssemblyProduct("HexSwap")]
-[assembly: AssemblyVersion("1.1.1.0")]
-[assembly: AssemblyFileVersion("1.1.1.0")]
+[assembly: AssemblyVersion("1.1.2.0")]
+[assembly: AssemblyFileVersion("1.1.2.0")]
 
 namespace HexSwap
 {
@@ -31,7 +31,7 @@ namespace HexSwap
         internal readonly Engine engine;
         internal readonly Options options;
         readonly bool demo;
-        string previousRoster = "", lastStatus = "";
+        string lastStatus = "";
         int previousHero = -1, previousReserved = -1;
         Brush Mint { get { return (Brush)window.Resources["Mint"]; } }
         Brush Dim { get { return (Brush)window.Resources["Dim"]; } }
@@ -212,7 +212,8 @@ namespace HexSwap
         {
             MessageBox.Show(window,
                 "仅在海克斯大乱斗与普通大乱斗中工作。自动接受开关分别控制两种模式，最小化仍有效，关闭窗口即可停止。\n\n" +
-                "换人模式默认开启「延迟换人」：点击刚上架冷却中的候补英雄会自动预约，满 3 秒冷却后再随机叠加可配置的附加延迟（默认 120~200 毫秒，支持在 0~1000 毫秒间手动调整；上下限相等时按固定偏移触发；再次点击可取消预约）。关闭开关可切换为「立即换人」。连续换人受 1 秒最小间隔节流限制。\n\n" +
+                "开启「延迟换人」后，可在自己选完后提前预约。工具检测到全队完成初选时，首批候补英雄统一开始 3 秒冷却。之后新上架的英雄单独计时。\n\n" +
+                "冷却已结束的英雄，点击立即换人。提前预约时，冷却结束后再等待附加延迟（默认 120~200 毫秒，范围 0~1000 毫秒）。上下限相等时使用固定延迟。再次点击同一英雄可取消预约。关闭开关后立即换人。两次请求至少间隔 1 秒。\n\n" +
                 "先在游戏里选择初始英雄，再点候补席头像。实际换人结果以客户端为准。\n\n" +
                 "英雄名称和头像自动跟随本机游戏客户端更新。读取失败时优先使用缓存，其次使用内置资料。\n\n" +
                 "若提示权限不足，请用相同权限运行客户端和工具。客户端更新可能导致连接失败。第三方自动化可能违反游戏规则，带来账号处罚风险。\n\n" +
@@ -297,44 +298,49 @@ namespace HexSwap
             var tip = Label("Tip");
             if (count==0) { tip.Text=""; tip.Foreground=Dim; }
             else if (engine.Pending!=0) { tip.Text="正在换英雄…"; tip.Foreground=Mint; }
-            else if (engine.Reserved!=0) { tip.Text="已预约换为 " + Name(engine.Reserved) + "，等待冷却…（再次点击取消）"; tip.Foreground=Gold; }
+            else if (engine.Reserved!=0)
+            {
+                tip.Text="已预约换为 " + Name(engine.Reserved) +
+                    (engine.WaitingForInitialPicks ? " · 等待全队完成初选（再次点击取消）" : "（再次点击取消）");
+                tip.Foreground=Gold;
+            }
+            else if (engine.Current>0 && options.DelaySwap && engine.WaitingForInitialPicks)
+            {
+                tip.Text="可点击预约 · 全队完成初选后，候补英雄统一冷却 3 秒";
+                tip.Foreground=Dim;
+            }
             else if (engine.Current>0)
             {
+                string range=options.DelayMinMs==options.DelayMaxMs
+                    ? options.DelayMinMs.ToString() : options.DelayMinMs + "~" + options.DelayMaxMs;
                 tip.Text=options.DelaySwap
-                    ? (options.DelayMinMs==options.DelayMaxMs
-                        ? "点击头像换英雄（延迟模式：冷却后 +" + options.DelayMinMs + "ms）"
-                        : "点击头像换英雄（延迟模式：冷却后 +" + options.DelayMinMs + "~" + options.DelayMaxMs + "ms）")
+                    ? "延迟模式 · 已就绪立即换，提前预约等冷却结束 +" + range + "ms"
                     : "点击头像立即换英雄（立即模式）";
                 tip.Foreground=Dim;
             }
             else { tip.Text="请先在游戏中选择初始英雄"; tip.Foreground=Gold; }
             grid.IsEnabled=engine.Pending==0 && engine.Current>0;
             grid.Opacity=grid.IsEnabled ? 1 : .62;
-            var roster=String.Join(",",engine.Bench);
-            if (roster==previousRoster)
+            // WPF sends Click on release. Detaching a pressed button on an unrelated
+            // roster update loses its mouse capture. Replace only slots that changed.
+            for (int slot=grid.Children.Count-1; slot>=0; slot--)
             {
-                if (previousReserved!=engine.Reserved)
-                {
-                    int oldReserved=previousReserved;
-                    previousReserved=engine.Reserved;
-                    if (refreshButtons.ContainsKey(oldReserved)) refreshButtons[oldReserved]();
-                    if (refreshButtons.ContainsKey(previousReserved)) refreshButtons[previousReserved]();
-                }
-                return;
+                int oldId=(int)((Button)grid.Children[slot]).Tag;
+                if (slot<count && engine.Bench[slot]==oldId) continue;
+                refreshButtons.Remove(oldId);
+                grid.Children.RemoveAt(slot);
             }
-            previousRoster=roster;
-            previousReserved=engine.Reserved;
-            grid.Children.Clear();
-            refreshButtons.Clear();
-            foreach (int id in engine.Bench)
+            for (int slot=0; slot<count; slot++)
             {
+                int id=engine.Bench[slot];
+                if (refreshButtons.ContainsKey(id)) continue;
                 var portrait = new Border {Width=62, Height=62, CornerRadius=new CornerRadius(7)};
                 var stack=new StackPanel();
                 stack.Children.Add(portrait);
                 var label = new TextBlock { FontSize=12, HorizontalAlignment=HorizontalAlignment.Center,
                     TextTrimming=TextTrimming.CharacterEllipsis, MaxWidth=80, Margin=new Thickness(0,4,0,0) };
                 stack.Children.Add(label);
-                var button = new Button {Content=stack, Height=93, Margin=new Thickness(1,0,1,4),
+                var button = new Button {Tag=id, Content=stack, Height=93, Margin=new Thickness(1,0,1,4),
                     Foreground=Brushes.White};
                 // Preserve focus and any click in progress while the image loads.
                 refreshButtons[id] = delegate {
@@ -346,14 +352,20 @@ namespace HexSwap
                     label.Text=Name(id);
                     label.Foreground=reserved ? Gold : Brushes.White;
                     button.ToolTip=reserved
-                        ? "已预约 " + label.Text + "，等待冷却…（点击取消预约）"
+                        ? "已预约 " + label.Text + "（点击取消预约）"
                         : "换为 " + label.Text + "  " + heroes.Title(id);
                     System.Windows.Automation.AutomationProperties.SetName(button,
                         (reserved ? "取消预约" : "换为") + label.Text);
                 };
                 refreshButtons[id]();
                 button.Click += async delegate { await engine.Swap(id); };
-                grid.Children.Add(button);
+                grid.Children.Insert(slot,button);
+            }
+            if (previousReserved!=engine.Reserved)
+            {
+                if (refreshButtons.ContainsKey(previousReserved)) refreshButtons[previousReserved]();
+                previousReserved=engine.Reserved;
+                if (refreshButtons.ContainsKey(previousReserved)) refreshButtons[previousReserved]();
             }
         }
     }

@@ -76,6 +76,7 @@ namespace HexSwap
     internal sealed class Engine : IDisposable
     {
         const int BenchCooldownMs = 3000;
+        const int AramTeamSize = 5;
         const int SwapThrottleMs = 1000;
         const int AcceptDelayMinMs = 1200;
         const int AcceptDelayMaxMs = 2800;
@@ -95,10 +96,11 @@ namespace HexSwap
 
         IClient client;
         public IHeroAssets Assets { get { return client as IHeroAssets; } }
-        bool stopped, accepted, accepting, benchInitialized, hasSwapped;
-        int revision, attempts, previousCurrent, reservationSeq;
+        bool stopped, accepted, accepting, initialPicksComplete, hasSwapped;
+        int revision, attempts, reservationSeq;
         long retryAfterMs, lastSwapAtMs, nextWsAttemptMs = long.MinValue;
         CancellationTokenSource reservationCts, acceptCts;
+        TaskCompletionSource<bool> waitingReservation;
         Selection pendingSelect;
 
         public int Error = -5;
@@ -110,6 +112,7 @@ namespace HexSwap
         public Action<string, bool> Log = delegate {};
         public Func<int, string> Name = id => "#" + id;
         public bool Supported { get { return Queue == 450 || Queue == 2400; } }
+        public bool WaitingForInitialPicks { get { return Phase == "ChampSelect" && Supported && !initialPicksComplete; } }
 
         public Engine(Func<IClient> discover, Options settings)
         {
@@ -140,6 +143,9 @@ namespace HexSwap
             reservationSeq++;
             var cts = reservationCts;
             reservationCts = null;
+            var waiting = waitingReservation;
+            waitingReservation = null;
+            if (waiting != null) waiting.TrySetCanceled();
             if (cts != null)
             {
                 try { cts.Cancel(); } catch (Exception) { }
@@ -164,21 +170,35 @@ namespace HexSwap
             retryAfterMs = 0;
         }
 
+        static bool TeamHasPicked(Selection select)
+        {
+            // A partial roster must not start the countdown. Some sessions omit pick actions.
+            var team = select.myTeam;
+            if (team == null || team.Length != AramTeamSize || team.Any(p => p == null || p.championId <= 0))
+                return false;
+            var cells = new HashSet<int>(team.Select(p => p.cellId));
+            if (cells.Count != AramTeamSize) return false;
+            if (select.actions == null) return true;
+            return !select.actions.Where(group => group != null).SelectMany(group => group).Any(action =>
+                action != null && action.isAllyAction != false && action.actorCellId.HasValue &&
+                cells.Contains(action.actorCellId.Value) && action.completed == false &&
+                String.Equals(action.type, "pick", StringComparison.OrdinalIgnoreCase));
+        }
+
         void SetRoster(Selection select)
         {
             if (select == null)
             {
                 Current = 0;
                 Bench = new int[0];
-                benchInitialized = false;
-                previousCurrent = 0;
+                initialPicksComplete = false;
                 benchReadyAt.Clear();
                 ClearReservation(null, false, false);
                 return;
             }
             Champion me = null;
             if (select.myTeam != null)
-                me = select.myTeam.FirstOrDefault(x => x.cellId == select.localPlayerCellId);
+                me = select.myTeam.FirstOrDefault(x => x != null && x.cellId == select.localPlayerCellId);
             int nextCurrent = me == null ? 0 : me.championId;
             int[] nextBench = select.benchEnabled == false || select.benchChampions == null
                 ? new int[0]
@@ -186,12 +206,14 @@ namespace HexSwap
                     .Where(id => id > 0 && id != nextCurrent).Distinct().ToArray();
 
             long now = NowMs();
-            if (!benchInitialized)
+            if (!initialPicksComplete)
             {
-                // Heroes already sitting on the bench on our first ChampSelect frame are treated as ready.
-                benchInitialized = true;
-                benchReadyAt.Clear();
-                foreach (int id in nextBench) benchReadyAt[id] = now;
+                // All initial cards share the last pick's deadline, including on late connection.
+                if (nextCurrent > 0 && select.benchEnabled != false && TeamHasPicked(select))
+                {
+                    initialPicksComplete = true;
+                    foreach (int id in nextBench) benchReadyAt[id] = now + BenchCooldownMs;
+                }
             }
             else
             {
@@ -202,16 +224,21 @@ namespace HexSwap
                 {
                     if (benchReadyAt.ContainsKey(id)) continue;
                     // Original owner has no 3s lock when putting their own previous hero onto the bench.
-                    benchReadyAt[id] = previousCurrent > 0 && id == previousCurrent ? now : now + BenchCooldownMs;
+                    benchReadyAt[id] = id == Current ? now : now + BenchCooldownMs;
                 }
             }
 
             Current = nextCurrent;
             Bench = nextBench;
-            previousCurrent = nextCurrent;
 
             if (Reserved != 0 && !Bench.Contains(Reserved))
                 ClearReservation(Name(Reserved) + "已离开候补席，已取消预约", true, false);
+            else if (initialPicksComplete && waitingReservation != null)
+            {
+                var waiting = waitingReservation;
+                waitingReservation = null;
+                waiting.TrySetResult(true);
+            }
         }
 
         async Task SafeDelay(int ms, CancellationToken token)
@@ -462,27 +489,35 @@ namespace HexSwap
                 return false;
             }
 
-            long readyAt;
-            if (settings.DelaySwap && benchReadyAt.TryGetValue(id, out readyAt) && readyAt > NowMs())
+            bool waitForPicks = settings.DelaySwap && WaitingForInitialPicks;
+            long remainingMs = settings.DelaySwap ? CooldownRemainingMs(id) : 0;
+            if (waitForPicks || remainingMs > 0)
             {
-                ClearReservation(null, false, false);
                 settings.Normalize();
                 int minMs = settings.DelayMinMs;
                 int maxMs = settings.DelayMaxMs;
-                int jitter = minMs == maxMs ? minMs : NextRandom(minMs, maxMs);
-                long waitMs = readyAt + jitter - NowMs();
-                if (waitMs < 0) waitMs = 0;
+                int extraMs = minMs == maxMs ? minMs : NextRandom(minMs, maxMs);
+                long waitMs = remainingMs + extraMs;
 
+                ClearReservation(null, false, false);
                 int seq = ++reservationSeq;
                 var cts = CancellationTokenSource.CreateLinkedTokenSource(stopCts.Token);
                 reservationCts = cts;
                 Reserved = id;
-                Log("已预约换为" + Name(id) + "，等待冷却…", false);
+                var waiting = waitForPicks ? new TaskCompletionSource<bool>() : null;
+                waitingReservation = waiting;
+                Log("已预约换为" + Name(id) + (waitForPicks ? "，等待全队完成初选" : "，等待 " + waitMs + "ms"), false);
                 Changed();
                 try
                 {
-                    if (waitMs > 0)
-                        await DelayAsync((int)Math.Min(waitMs, Int32.MaxValue), cts.Token);
+                    if (waiting != null)
+                    {
+                        await waiting.Task;
+                        if (stopped || seq != reservationSeq) return false;
+                        waitMs = CooldownRemainingMs(id) + extraMs;
+                        Log("全队已完成初选，等待 " + waitMs + "ms", false);
+                    }
+                    await DelayAsync((int)Math.Min(waitMs, Int32.MaxValue), cts.Token);
                 }
                 catch (OperationCanceledException)
                 {

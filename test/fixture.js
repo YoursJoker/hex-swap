@@ -40,7 +40,8 @@ server.on('request',(req,res)=>{
       break
     case 'GET /lol-champ-select/v1/session':
       return res.end(JSON.stringify({benchEnabled:true,localPlayerCellId:3,
-        myTeam:[{cellId:0,championId:99},{cellId:3,championId:current}],
+        myTeam:[99,22,157,current,45].map((championId,cellId)=>({cellId,championId})),
+        actions:[[{actorCellId:3,type:'pick',completed:true,isAllyAction:true}]],
         benchChampions:[{championId:current===103?81:103}]}))
     case 'POST /lol-champ-select/v1/session/bench/swap/81':
       assert.equal(current,103)

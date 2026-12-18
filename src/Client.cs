@@ -45,10 +45,18 @@ namespace HexSwap
         public int cellId { get; set; }
         public int championId { get; set; }
     }
+    public class SelectAction
+    {
+        public int? actorCellId { get; set; }
+        public bool? isAllyAction { get; set; }
+        public string type { get; set; }
+        public bool? completed { get; set; }
+    }
     public class Selection
     {
         public int? localPlayerCellId { get; set; }
         public Champion[] myTeam { get; set; }
+        public SelectAction[][] actions { get; set; }
         public Champion[] benchChampions { get; set; }
         public bool? benchEnabled { get; set; }
     }
