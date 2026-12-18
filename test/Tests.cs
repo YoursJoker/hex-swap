@@ -1,18 +1,27 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.Security;
+using System.Net.WebSockets;
+using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using HexSwap;
 
 class Tests : Demo
 {
-    int accepts,swaps;
-    bool unavailable,failAccept;
+    int accepts, swaps;
+    bool unavailable, failAccept, failAccept500, failSwap;
     Action onCheck;
     TaskCompletionSource<bool> pending;
+
     public override Task Accept()
     {
         accepts++;
         if (failAccept) throw new ClientError(409);
+        if (failAccept500) throw new ClientError(503);
         return base.Accept();
     }
     public override Task<ReadyCheck> Ready()
@@ -24,109 +33,606 @@ class Tests : Demo
     {
         swaps++;
         if (pending != null) await pending.Task;
-        if (unavailable) { Heroes = new[] {103,99}; return; }
+        if (failSwap) throw new ClientError(500);
+        if (unavailable) { Heroes = new[] { 103, 99 }; return; }
         await base.Swap(id);
     }
-    static void Assert(bool ok,string label)
+
+    static void Assert(bool ok, string label)
     {
-        if (!ok) throw new Exception(label);
+        if (!ok) throw new Exception("FAIL: " + label);
         Console.WriteLine("PASS " + label);
     }
+
+    sealed class FakeSocket : WebSocket
+    {
+        readonly Queue<Tuple<byte[], WebSocketMessageType, bool>> chunks =
+            new Queue<Tuple<byte[], WebSocketMessageType, bool>>();
+        WebSocketState state = WebSocketState.Open;
+        public bool Aborted, Disposed;
+
+        public void EnqueueText(string text, int chunkSize)
+        {
+            byte[] bytes = Encoding.UTF8.GetBytes(text);
+            for (int i = 0; i < bytes.Length; i += chunkSize)
+            {
+                int len = Math.Min(chunkSize, bytes.Length - i);
+                byte[] slice = new byte[len];
+                Buffer.BlockCopy(bytes, i, slice, 0, len);
+                chunks.Enqueue(Tuple.Create(slice, WebSocketMessageType.Text, i + len >= bytes.Length));
+            }
+        }
+        public void EnqueueClose()
+        {
+            chunks.Enqueue(Tuple.Create(new byte[0], WebSocketMessageType.Close, true));
+        }
+
+        public override WebSocketCloseStatus? CloseStatus { get { return null; } }
+        public override string CloseStatusDescription { get { return null; } }
+        public override WebSocketState State { get { return state; } }
+        public override string SubProtocol { get { return null; } }
+        public override void Abort() { Aborted = true; state = WebSocketState.Aborted; }
+        public override Task CloseAsync(WebSocketCloseStatus closeStatus, string statusDescription, CancellationToken cancellationToken)
+        {
+            state = WebSocketState.Closed;
+            return Task.FromResult(0);
+        }
+        public override Task CloseOutputAsync(WebSocketCloseStatus closeStatus, string statusDescription, CancellationToken cancellationToken)
+        {
+            state = WebSocketState.Closed;
+            return Task.FromResult(0);
+        }
+        public override void Dispose() { Disposed = true; }
+        public override Task<WebSocketReceiveResult> ReceiveAsync(ArraySegment<byte> buffer, CancellationToken cancellationToken)
+        {
+            if (chunks.Count == 0)
+            {
+                state = WebSocketState.CloseReceived;
+                return Task.FromResult(new WebSocketReceiveResult(0, WebSocketMessageType.Close, true));
+            }
+            var item = chunks.Dequeue();
+            if (item.Item2 == WebSocketMessageType.Close)
+            {
+                state = WebSocketState.CloseReceived;
+                return Task.FromResult(new WebSocketReceiveResult(0, WebSocketMessageType.Close, true));
+            }
+            Buffer.BlockCopy(item.Item1, 0, buffer.Array, buffer.Offset, item.Item1.Length);
+            return Task.FromResult(new WebSocketReceiveResult(item.Item1.Length, item.Item2, item.Item3));
+        }
+        public override Task SendAsync(ArraySegment<byte> buffer, WebSocketMessageType messageType, bool endOfMessage, CancellationToken cancellationToken)
+        {
+            return Task.FromResult(0);
+        }
+    }
+
+    sealed class FakeEventStream : IClientEventStream
+    {
+        readonly Queue<TaskCompletionSource<ClientEvent>> waiters = new Queue<TaskCompletionSource<ClientEvent>>();
+        readonly Queue<ClientEvent> buffered = new Queue<ClientEvent>();
+        bool closed;
+        Exception error;
+        public bool Disposed;
+
+        public void Push(ClientEvent ev)
+        {
+            if (waiters.Count > 0) waiters.Dequeue().TrySetResult(ev);
+            else buffered.Enqueue(ev);
+        }
+        public void Close()
+        {
+            closed = true;
+            while (waiters.Count > 0) waiters.Dequeue().TrySetResult(null);
+        }
+        public void Fail(Exception ex)
+        {
+            error = ex;
+            while (waiters.Count > 0) waiters.Dequeue().TrySetException(ex);
+        }
+        public Task<ClientEvent> Next(CancellationToken token)
+        {
+            if (error != null)
+            {
+                var ex = error; error = null;
+                var failed = new TaskCompletionSource<ClientEvent>();
+                failed.SetException(ex);
+                return failed.Task;
+            }
+            if (buffered.Count > 0) return Task.FromResult(buffered.Dequeue());
+            if (closed) return Task.FromResult<ClientEvent>(null);
+            var tcs = new TaskCompletionSource<ClientEvent>();
+            token.Register(() => tcs.TrySetCanceled());
+            waiters.Enqueue(tcs);
+            return tcs.Task;
+        }
+        public void Dispose()
+        {
+            Disposed = true;
+            Close();
+        }
+    }
+
+    sealed class EventDemoClient : Demo, IEventClient
+    {
+        public int FlowGets, SelectGets, OpenCalls;
+        public bool FailOpen;
+        public FakeEventStream Stream;
+
+        public override Task<Flow> GameFlow()
+        {
+            FlowGets++;
+            return base.GameFlow();
+        }
+        public override Task<Selection> Select()
+        {
+            SelectGets++;
+            return base.Select();
+        }
+        public Task<IClientEventStream> OpenEvents(CancellationToken token)
+        {
+            OpenCalls++;
+            if (FailOpen) throw new IOException("WS handshake failed");
+            Stream = new FakeEventStream();
+            return Task.FromResult<IClientEventStream>(Stream);
+        }
+    }
+
+    static async Task TestTlsScope()
+    {
+        var allowed = (HttpWebRequest)WebRequest.Create("https://127.0.0.1:41234/");
+        var wrongPort = (HttpWebRequest)WebRequest.Create("https://127.0.0.1:41235/");
+        var wrongHost = (HttpWebRequest)WebRequest.Create("https://localhost:41234/");
+        var external = (HttpWebRequest)WebRequest.Create("https://example.com:443/");
+
+        var before = ServicePointManager.ServerCertificateValidationCallback;
+        using (new LoopbackTlsScope(41234))
+        {
+            Assert(LoopbackTlsScope.Validate(allowed, null, null, SslPolicyErrors.RemoteCertificateChainErrors),
+                "TLS scope allows exact 127.0.0.1:<port>");
+            Assert(!LoopbackTlsScope.Validate(wrongPort, null, null, SslPolicyErrors.RemoteCertificateChainErrors),
+                "TLS scope rejects other loopback port");
+            Assert(!LoopbackTlsScope.Validate(wrongHost, null, null, SslPolicyErrors.RemoteCertificateChainErrors),
+                "TLS scope rejects non-127.0.0.1 host");
+            Assert(!LoopbackTlsScope.Validate(external, null, null, SslPolicyErrors.RemoteCertificateChainErrors),
+                "TLS scope rejects external host");
+            Assert(LoopbackTlsScope.Validate(external, null, null, SslPolicyErrors.None),
+                "TLS scope still allows valid certs");
+        }
+        Assert(!LoopbackTlsScope.Validate(allowed, null, null, SslPolicyErrors.RemoteCertificateChainErrors),
+            "TLS scope revoked after dispose");
+        Assert(ServicePointManager.ServerCertificateValidationCallback == before,
+            "TLS scope restores previous callback");
+        await Task.FromResult(0);
+    }
+
+    static async Task TestWampFragmentationAndParsing()
+    {
+        var sock = new FakeSocket();
+        // Ignored opcode + ignored sub-URI + fragmented ChampSelect + fragmented Flow + Delete Ready + Close
+        sock.EnqueueText("[0,\"welcome\"]", 5);
+        sock.EnqueueText("[8,\"OnJsonApiEvent_lol-champ-select_v1_session\",{\"uri\":\"/lol-champ-select/v1/session/timer\",\"eventType\":\"Update\",\"data\":{\"adjustedTimeLeftInPhase\":10000}}]", 17);
+        sock.EnqueueText("[8,\"OnJsonApiEvent_lol-champ-select_v1_session\",{\"uri\":\"/lol-champ-select/v1/session\",\"eventType\":\"Update\",\"data\":{\"localPlayerCellId\":1,\"benchEnabled\":true,\"myTeam\":[{\"cellId\":1,\"championId\":103}],\"benchChampions\":[{\"championId\":81},{\"championId\":222}]}}]", 13);
+        sock.EnqueueText("[8,\"OnJsonApiEvent_lol-gameflow_v1_session\",{\"uri\":\"/lol-gameflow/v1/session\",\"eventType\":\"Update\",\"data\":{\"phase\":\"InProgress\",\"gameData\":{\"queue\":{\"id\":2400}}}}]", 11);
+        sock.EnqueueText("[8,\"OnJsonApiEvent_lol-matchmaking_v1_ready-check\",{\"uri\":\"/lol-matchmaking/v1/ready-check\",\"eventType\":\"Delete\",\"data\":null}]", 19);
+        sock.EnqueueClose();
+
+        using (var stream = new LcuEventStream(sock))
+        {
+            var e1 = await stream.Next(CancellationToken.None);
+            Assert(e1 != null && e1.Kind == EventKind.Select && !e1.Deleted &&
+                e1.Select != null && e1.Select.benchChampions.Length == 2,
+                "WAMP fragmented Select assembled and sub-URI ignored");
+            var e2 = await stream.Next(CancellationToken.None);
+            Assert(e2 != null && e2.Kind == EventKind.Flow && e2.Flow.phase == "InProgress" && e2.Flow.QueueId() == 2400,
+                "WAMP fragmented Flow assembled");
+            var e3 = await stream.Next(CancellationToken.None);
+            Assert(e3 != null && e3.Kind == EventKind.Ready && e3.Deleted && e3.Ready == null,
+                "WAMP Delete event handled");
+            var e4 = await stream.Next(CancellationToken.None);
+            Assert(e4 == null, "WAMP Close returns null");
+        }
+        Assert(sock.Disposed && sock.Aborted, "LcuEventStream disposes underlying socket");
+    }
+
+    static async Task TestWebSocketEventDrivenAndDegradation()
+    {
+        var evClient = new EventDemoClient();
+        evClient.Session = new Flow { phase = "Lobby", gameData = new GameData { queue = new QueueInfo { id = 2400 } } };
+        var prefs = new Options { Mayhem = false };
+        long fakeNow = 1000;
+        var pollDelays = new List<int>();
+        TaskCompletionSource<bool> activeDelayGate = null;
+
+        using (var app = new Engine(() => evClient, prefs))
+        {
+            app.NowMs = () => fakeNow;
+            app.WsRetryMs = 5000;
+            app.DelayAsync = async (ms, ct) => {
+                pollDelays.Add(ms);
+                fakeNow += ms;
+                var gate = new TaskCompletionSource<bool>();
+                activeDelayGate = gate;
+                using (ct.Register(() => gate.TrySetCanceled()))
+                    await gate.Task;
+            };
+
+            var runTask = app.Run();
+            // Wait briefly for initial snapshot + WS listen
+            for (int i = 0; i < 40 && !app.UsingEvents; i++) await Task.Delay(10);
+            Assert(app.UsingEvents && evClient.OpenCalls == 1 && evClient.FlowGets == 1 && evClient.SelectGets == 0,
+                "WS connected and fetched single initial snapshot");
+
+            // Push ChampSelect via WS (even Select slightly before Flow!)
+            evClient.Stream.Push(new ClientEvent {
+                Kind = EventKind.Select,
+                Select = new Selection {
+                    localPlayerCellId = 2, benchEnabled = true,
+                    myTeam = new[] { new Champion { cellId = 2, championId = 103 } },
+                    benchChampions = new[] { new Champion { championId = 81 } }
+                }
+            });
+            evClient.Stream.Push(new ClientEvent {
+                Kind = EventKind.Flow,
+                Flow = new Flow { phase = "ChampSelect", gameData = new GameData { queue = new QueueInfo { id = 2400 } } }
+            });
+            for (int i = 0; i < 40 && app.Current != 103; i++) await Task.Delay(10);
+            Assert(app.Phase == "ChampSelect" && app.Current == 103 && app.Bench.Length == 1 && app.Bench[0] == 81,
+                "WS drove ChampSelect state (including early Select event)");
+
+            // Transition to InProgress via WS
+            evClient.Stream.Push(new ClientEvent {
+                Kind = EventKind.Flow,
+                Flow = new Flow { phase = "InProgress", gameData = new GameData { queue = new QueueInfo { id = 2400 } } }
+            });
+            for (int i = 0; i < 40 && app.Phase != "InProgress"; i++) await Task.Delay(10);
+            Assert(app.Phase == "InProgress" && app.Current == 0 && app.Bench.Length == 0,
+                "WS drove InProgress state and cleared roster");
+            Assert(evClient.FlowGets == 1 && evClient.SelectGets == 0,
+                "0 HTTP polling while WS is online in ChampSelect and InProgress");
+
+            // Simulate WS drop + handshake failure -> graceful degradation to long-interval polling
+            evClient.Session = new Flow { phase = "InProgress", gameData = new GameData { queue = new QueueInfo { id = 2400 } } };
+            evClient.FailOpen = true;
+            var oldStream = evClient.Stream;
+            oldStream.Fail(new IOException("WS dropped"));
+            for (int i = 0; i < 40 && pollDelays.Count < 1; i++) await Task.Delay(10);
+            Assert(!app.UsingEvents && oldStream.Disposed && pollDelays[0] == 10000,
+                "WS disconnect degrades to 10s polling in InProgress");
+
+            // Allow WS reconnect on next cycle after backoff elapsed
+            evClient.FailOpen = false;
+            activeDelayGate.TrySetResult(true);
+            for (int i = 0; i < 40 && !app.UsingEvents; i++) await Task.Delay(10);
+            Assert(app.UsingEvents && evClient.OpenCalls == 2,
+                "WS automatically reconnects after retry backoff");
+
+            app.Dispose();
+            await runTask;
+        }
+    }
+
+    async Task TestBenchCooldownReservationAndThrottle()
+    {
+        var prefs = new Options { Mayhem = false, DelaySwap = true };
+        long fakeNow = 10000;
+        int lastRandMin = 0, lastRandMax = 0, forcedJitter = 165;
+        var recordedDelays = new List<int>();
+        TaskCompletionSource<bool> delayGate = null;
+        var logs = new List<string>();
+
+        Heroes = new[] { 103, 81 };
+        Session = new Flow { phase = "ChampSelect", gameData = new GameData { queue = new QueueInfo { id = 2400 } } };
+        swaps = 0; unavailable = false; failSwap = false; pending = null;
+
+        using (var app = new Engine(() => this, prefs))
+        {
+            app.NowMs = () => fakeNow;
+            app.NextRandom = (min, max) => { lastRandMin = min; lastRandMax = max; return forcedJitter; };
+            app.DelayAsync = async (ms, ct) => {
+                recordedDelays.Add(ms);
+                if (delayGate != null)
+                {
+                    var g = delayGate;
+                    using (ct.Register(() => g.TrySetCanceled()))
+                        await g.Task;
+                }
+                fakeNow += ms;
+            };
+            app.Log = (msg, err) => logs.Add(msg);
+
+            // 1. First ChampSelect snapshot: heroes already on bench have 0 cooldown
+            await app.Poll();
+            Assert(app.CooldownRemainingMs(81) == 0, "initial bench hero has 0ms cooldown");
+            Assert(await app.Swap(81) && app.Current == 81 && app.Bench[0] == 103 && swaps == 1,
+                "initial bench hero swaps immediately");
+
+            // 2. Hero 103 was our previous Current -> 0ms cooldown!
+            Assert(app.CooldownRemainingMs(103) == 0, "hero just swapped away by self has 0ms cooldown");
+
+            // 3. 1000ms client throttle after successful swap
+            fakeNow += 999;
+            Assert(!await app.Swap(103) && swaps == 1, "swap throttled at 999ms after previous swap");
+            fakeNow += 1; // now 1000ms
+            Assert(await app.Swap(103) && app.Current == 103 && swaps == 2,
+                "self-dropped hero swaps immediately once 1000ms throttle passes");
+
+            // 4. 1000ms client throttle after FAILED swap
+            fakeNow += 1000;
+            failSwap = true;
+            Assert(!await app.Swap(81) && swaps == 3, "failed swap returns false");
+            failSwap = false;
+            fakeNow += 500;
+            Assert(!await app.Swap(81) && swaps == 3, "swap throttled at 500ms after failed swap");
+            fakeNow += 500; // now 1000ms since failure
+
+            // 5. Teammate adds new heroes 222 and 99 -> 3000ms cooldown
+            Heroes = new[] { 103, 81, 222, 99 };
+            await app.Poll();
+            Assert(app.CooldownRemainingMs(222) == 3000 && app.CooldownRemainingMs(99) == 3000,
+                "teammate-added bench heroes start 3000ms cooldown");
+            Assert(app.CooldownRemainingMs(81) == 0, "existing hero remains ready");
+
+            // 6. Clicking cooling-down hero in DelaySwap=true reserves (does NOT swap immediately)
+            fakeNow += 400; // 2600ms remaining
+            recordedDelays.Clear();
+            delayGate = new TaskCompletionSource<bool>();
+            var reserve222 = app.Swap(222);
+            Assert(app.Reserved == 222 && swaps == 3, "cooling-down hero enters reserved state without immediate POST");
+            Assert(lastRandMin == 120 && lastRandMax == 200 && recordedDelays[0] == 2600 + forcedJitter,
+                "reservation waits remaining cooldown + random [120, 200]ms");
+
+            // 7. Clicking same reserved hero cancels reservation
+            Assert(!await app.Swap(222) && app.Reserved == 0, "clicking same hero cancels reservation");
+            Assert(!await reserve222 && swaps == 3, "cancelled reservation does not execute swap");
+
+            // 8. Switching reservation target to another hero (99)
+            recordedDelays.Clear();
+            delayGate = new TaskCompletionSource<bool>();
+            var firstRes = app.Swap(222);
+            Assert(app.Reserved == 222, "re-reserved 222");
+            var gateFor99 = new TaskCompletionSource<bool>();
+            delayGate = gateFor99;
+            var secondRes = app.Swap(99);
+            Assert(app.Reserved == 99 && !await firstRes, "switching reservation cancels previous target");
+
+            // 9. Let 99's reservation expire -> executes swap cleanly
+            gateFor99.SetResult(true);
+            Assert(await secondRes && app.Current == 99 && app.Reserved == 0 && swaps == 4,
+                "reservation fires single swap after 3000 + [120,200]ms");
+
+            // 10. Hero taken by teammate during wait auto-cancels reservation
+            fakeNow += 1000;
+            Heroes = new[] { 99, 81, 222, 157 };
+            await app.Poll();
+            Assert(app.CooldownRemainingMs(157) == 3000, "new hero 157 starts 3000ms cooldown");
+            delayGate = new TaskCompletionSource<bool>();
+            var res157 = app.Swap(157);
+            Assert(app.Reserved == 157, "reserved 157");
+            Heroes = new[] { 99, 81, 222 }; // teammate took 157
+            await app.Poll();
+            Assert(app.Reserved == 0 && !await res157 && swaps == 4,
+                "reservation auto-cancels when hero leaves bench");
+
+            // 11. Leaving ChampSelect clears cooldown records and cancels active reservation
+            Heroes = new[] { 99, 81, 222, 51 };
+            await app.Poll();
+            delayGate = new TaskCompletionSource<bool>();
+            var res51 = app.Swap(51);
+            Assert(app.Reserved == 51, "reserved 51");
+            Session.phase = "Lobby";
+            await app.Poll();
+            Assert(app.Reserved == 0 && !await res51 && app.CooldownRemainingMs(51) == 0,
+                "leaving ChampSelect cancels reservation and clears bench cooldown tracking");
+
+            // 12. DelaySwap = false (Immediate Mode) swaps newly added hero immediately (still honoring 1000ms throttle)
+            Session.phase = "ChampSelect";
+            Heroes = new[] { 103, 81 };
+            await app.Poll();
+            Heroes = new[] { 103, 81, 64 };
+            await app.Poll();
+            Assert(app.CooldownRemainingMs(64) == 3000, "hero 64 tracked at 3000ms cooldown");
+            prefs.DelaySwap = false;
+            delayGate = null;
+            Assert(await app.Swap(64) && app.Current == 64 && swaps == 5,
+                "DelaySwap=false swaps newly added hero immediately");
+            // Verify 1000ms throttle still enforced in immediate mode
+            fakeNow += 400;
+            Assert(!await app.Swap(81) && swaps == 5, "1000ms throttle enforced in immediate mode");
+        }
+    }
+
+    async Task TestAutoAcceptHumanDelayAndRevalidation()
+    {
+        var prefs = new Options { Mayhem = true, Aram = false };
+        long fakeNow = 0;
+        int randMin = 0, randMax = 0, delayRecorded = 0;
+        Action duringDelay = null;
+
+        Session = new Flow { phase = "ReadyCheck", gameData = new GameData { queue = new QueueInfo { id = 2400 } } };
+        Check = new ReadyCheck { state = "InProgress", playerResponse = "None" };
+        accepts = 0; failAccept = false; failAccept500 = false; onCheck = null;
+
+        using (var app = new Engine(() => this, prefs))
+        {
+            app.NowMs = () => fakeNow;
+            app.NextRandom = (min, max) => { randMin = min; randMax = max; return 1950; };
+            app.DelayAsync = (ms, ct) => {
+                delayRecorded = ms;
+                fakeNow += ms;
+                if (duringDelay != null) duringDelay();
+                return Task.FromResult(0);
+            };
+
+            // Toggle disabled during the random 1200-2800ms delay -> aborted
+            duringDelay = () => prefs.Mayhem = false;
+            await app.Poll();
+            Assert(randMin == 1200 && randMax == 2800 && delayRecorded == 1950 && accepts == 0,
+                "auto-accept waits 1200~2800ms and aborts if toggle disabled during delay");
+
+            // ReadyCheck state changed during delay -> aborted
+            prefs.Mayhem = true;
+            duringDelay = () => Check.state = "Completed";
+            await app.Poll();
+            Assert(accepts == 0, "auto-accept aborts if ReadyCheck ends during delay");
+
+            // Player responded manually during delay -> aborted
+            Check.state = "InProgress";
+            duringDelay = () => Check.playerResponse = "Declined";
+            await app.Poll();
+            Assert(accepts == 0, "auto-accept aborts if player responds during delay");
+
+            // Phase changed during delay -> aborted
+            Check.playerResponse = "None";
+            duringDelay = () => Session.phase = "Matchmaking";
+            await app.Poll();
+            Assert(accepts == 0, "auto-accept aborts if phase leaves ReadyCheck during delay");
+
+            // Still valid after delay -> accepts once
+            Session.phase = "ReadyCheck";
+            duringDelay = null;
+            await app.Poll();
+            Assert(accepts == 1, "auto-accept succeeds after human-like delay");
+
+            // 5xx retry backoff 1200ms and attempts cap at 2
+            Session.phase = "Matchmaking"; await app.Poll();
+            Session.phase = "ReadyCheck"; failAccept500 = true;
+            await app.Poll();
+            Assert(accepts == 2, "5xx first attempt recorded");
+            // Within 1200ms backoff -> no retry yet
+            fakeNow += 800;
+            await app.Poll();
+            Assert(accepts == 2, "5xx respects 1200ms backoff");
+            // After 1200ms -> 2nd attempt
+            fakeNow += 500;
+            await app.Poll();
+            Assert(accepts == 3, "5xx retries after 1200ms backoff");
+            // Attempts reached 2 -> no 3rd attempt even after backoff
+            fakeNow += 2000;
+            await app.Poll();
+            Assert(accepts == 3, "5xx stops at attempts == 2");
+        }
+    }
+
     async Task Run()
     {
         var prefs = new Options();
-        Assert(prefs.Mayhem && !prefs.Aram,"defaults");
+        Assert(prefs.Mayhem && !prefs.Aram && prefs.DelaySwap, "defaults include DelaySwap=true");
         var config = Path.GetTempFileName();
-        try {
+        try
+        {
+            prefs.DelaySwap = false;
             prefs.Save(config);
             var saved = Options.Read(config);
-            Assert(saved.Mayhem && !saved.Aram,"save and reload");
-            File.WriteAllText(config,"{");
-            Assert(!Options.Read(config).Mayhem,"corrupt config fails closed");
-        } finally { File.Delete(config); }
+            Assert(saved.Mayhem && !saved.Aram && !saved.DelaySwap, "save and reload DelaySwap=false");
+
+            // Legacy settings.json without DelaySwap field must default DelaySwap=true
+            File.WriteAllText(config, "{\"Mayhem\":true,\"Aram\":true,\"Pinned\":true}");
+            var legacy = Options.Read(config);
+            Assert(legacy.Mayhem && legacy.Aram && legacy.Pinned && legacy.DelaySwap,
+                "legacy settings without DelaySwap default to true");
+
+            File.WriteAllText(config, "{");
+            var corrupt = Options.Read(config);
+            Assert(!corrupt.Mayhem && corrupt.DelaySwap, "corrupt config fails closed with DelaySwap=true");
+        }
+        finally { File.Delete(config); }
+
+        prefs = new Options();
+        long fakeNow = 0;
         var queue = Session.gameData.queue;
-        using (var app = new Engine(() => this,prefs))
+        using (var app = new Engine(() => this, prefs))
         {
-            Session.phase="ReadyCheck";
-            queue.id=450; await app.Poll();
-            Assert(accepts==0,"regular ARAM off");
-            queue.id=420; await app.Poll();
-            queue.id=0; await app.Poll();
-            Assert(accepts==0,"ranked and unknown ignored");
-            queue.id=2400;
-            Check.playerResponse="Accepted"; await app.Poll();
-            Check.playerResponse="Declined"; await app.Poll();
-            Check.playerResponse="None"; Check.state="Completed"; await app.Poll();
-            Assert(accepts==0,"previous responses and ended checks ignored");
-            Check.state="InProgress";
-            onCheck=()=>prefs.Mayhem=false; await app.Poll();
-            prefs.Mayhem=true; onCheck=()=>queue.id=450; await app.Poll();
-            Assert(accepts==0,"queue or switch changed while waiting");
-            queue.id=2400; onCheck=null;
+            app.NowMs = () => fakeNow;
+            app.DelayAsync = (ms, ct) => { fakeNow += ms; return Task.FromResult(0); };
+
+            Session.phase = "ReadyCheck";
+            queue.id = 450; await app.Poll();
+            Assert(accepts == 0, "regular ARAM off");
+            queue.id = 420; await app.Poll();
+            queue.id = 0; await app.Poll();
+            Assert(accepts == 0, "ranked and unknown ignored");
+            queue.id = 2400;
+            Check.playerResponse = "Accepted"; await app.Poll();
+            Check.playerResponse = "Declined"; await app.Poll();
+            Check.playerResponse = "None"; Check.state = "Completed"; await app.Poll();
+            Assert(accepts == 0, "previous responses and ended checks ignored");
+            Check.state = "InProgress";
+            onCheck = () => prefs.Mayhem = false; await app.Poll();
+            prefs.Mayhem = true; onCheck = () => queue.id = 450; await app.Poll();
+            Assert(accepts == 0, "queue or switch changed while waiting");
+            queue.id = 2400; onCheck = null;
             await app.Poll(); await app.Poll();
-            Assert(accepts==1,"mayhem accepted once");
-            Session.phase="Matchmaking"; await app.Poll();
-            Session.phase="ReadyCheck"; queue.id=450; prefs.Aram=true;
+            Assert(accepts == 1, "mayhem accepted once");
+            Session.phase = "Matchmaking"; await app.Poll();
+            Session.phase = "ReadyCheck"; queue.id = 450; prefs.Aram = true;
             await app.Poll();
-            Assert(accepts==2,"regular opt-in on next match");
-            Session.phase="Matchmaking"; await app.Poll();
-            Session.phase="ReadyCheck"; failAccept=true;
+            Assert(accepts == 2, "regular opt-in on next match");
+            Session.phase = "Matchmaking"; await app.Poll();
+            Session.phase = "ReadyCheck"; failAccept = true;
             await app.Poll(); await app.Poll();
-            Assert(accepts==3,"no retry on 409");
-            Session.phase="ChampSelect"; queue.id=420; await app.Poll();
-            Assert(!await app.Swap(81) && swaps==0 && app.Bench.Length==0,"no swaps in ranked");
-            queue.id=450; await app.Poll();
-            Assert(!await app.Swap(1000) && swaps==0,"invalid hero rejected");
-            pending=new TaskCompletionSource<bool>();
-            var first=app.Swap(81);
-            Assert(!await app.Swap(99) && swaps==1,"concurrent click rejected");
+            Assert(accepts == 3, "no retry on 409");
+            Session.phase = "ChampSelect"; queue.id = 420; await app.Poll();
+            Assert(!await app.Swap(81) && swaps == 0 && app.Bench.Length == 0, "no swaps in ranked");
+            queue.id = 450; await app.Poll();
+            Assert(!await app.Swap(1000) && swaps == 0, "invalid hero rejected");
+            pending = new TaskCompletionSource<bool>();
+            var first = app.Swap(81);
+            Assert(!await app.Swap(99) && swaps == 1, "concurrent click rejected");
             pending.SetResult(true);
-            Assert(await first && app.Current==81 && app.Bench[0]==103,"swap and refresh");
-            unavailable=true; queue.id=2400; await app.Poll();
-            Assert(!await app.Swap(222) && app.Pending==0,"teammate took the hero");
-            Session.phase="InProgress"; await app.Poll();
-            Assert(app.Current==0 && app.Bench.Length==0,"cleared after selection");
+            Assert(await first && app.Current == 81 && app.Bench[0] == 103, "swap and refresh");
+            fakeNow += 1000;
+            unavailable = true; queue.id = 2400; await app.Poll();
+            Assert(!await app.Swap(222) && app.Pending == 0, "teammate took the hero");
+            Session.phase = "InProgress"; await app.Poll();
+            Assert(app.Current == 0 && app.Bench.Length == 0, "cleared after selection");
         }
-        bool fail=true;
-        using (var app = new Engine(()=> { if (fail) throw new ClientError(-3); return this; },prefs))
+        bool fail = true;
+        using (var app = new Engine(() => { if (fail) throw new ClientError(-3); return this; }, prefs))
         {
-            await app.Poll(); Assert(app.Error==-3,"access diagnostic");
-            fail=false; await app.Poll(); Assert(app.Error==0,"reconnected");
+            await app.Poll(); Assert(app.Error == -3, "access diagnostic");
+            fail = false; await app.Poll(); Assert(app.Error == 0, "reconnected");
         }
+
+        await TestTlsScope();
+        await TestWampFragmentationAndParsing();
+        await TestWebSocketEventDrivenAndDegradation();
+        await TestBenchCooldownReservationAndThrottle();
+        await TestAutoAcceptHumanDelayAndRevalidation();
     }
+
     static void Main(string[] args)
     {
-        if (args.Length==2 && args[0]=="--fixture")
+        if (args.Length == 2 && args[0] == "--fixture")
         {
             try
             {
-                using (var client = new LeagueClient(Int32.Parse(args[1]),"fixture"))
+                using (var client = new LeagueClient(Int32.Parse(args[1]), "fixture"))
                 {
-                    var entry=client.Heroes().GetAwaiter().GetResult()[0];
-                    Assert(entry.id==103 && entry.description=="阿狸","HTTPS localized champion summary");
-                    var png=client.Icon(entry.id).GetAwaiter().GetResult();
-                    Assert(png.Length>1000 && png[0]==137,"HTTPS champion PNG");
-                    var engine = new Engine(()=>client,new Options());
+                    var entry = client.Heroes().GetAwaiter().GetResult()[0];
+                    Assert(entry.id == 103 && entry.description == "阿狸", "HTTPS localized champion summary");
+                    var png = client.Icon(entry.id).GetAwaiter().GetResult();
+                    Assert(png.Length > 1000 && png[0] == 137, "HTTPS champion PNG");
+                    var engine = new Engine(() => client, new Options());
                     engine.Poll().GetAwaiter().GetResult();
-                    Assert(engine.Error==0 && engine.Phase=="ReadyCheck","HTTPS ready check");
+                    Assert(engine.Error == 0 && engine.Phase == "ReadyCheck", "HTTPS ready check");
                     engine.Poll().GetAwaiter().GetResult();
-                    Assert(engine.Bench.Length==1 && engine.Current==103,"HTTPS roster");
-                    Assert(engine.Swap(81).GetAwaiter().GetResult(),"HTTPS swap and verify");
+                    Assert(engine.Bench.Length == 1 && engine.Current == 103, "HTTPS roster");
+                    Assert(engine.Swap(81).GetAwaiter().GetResult(), "HTTPS swap and verify");
                 }
             }
             catch (Exception e)
             {
                 Console.Error.WriteLine(e.GetType().Name + " " + e.HResult);
                 Console.Error.WriteLine(e.Message);
-                Environment.ExitCode=1;
+                Environment.ExitCode = 1;
             }
             return;
         }
-        if (args.Length>0 && args[0]=="--probe")
+        if (args.Length > 0 && args[0] == "--probe")
         {
             try
             {
-                using (var c=LeagueClient.Connect()) {
+                using (var c = LeagueClient.Connect())
+                {
                     Console.WriteLine("LCU phase: " + c.GameFlow().GetAwaiter().GetResult().phase);
                 }
             }

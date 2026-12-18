@@ -122,9 +122,50 @@ class WindowTests
                 Capture(w,"demo");
                 var grid=(UniformGrid)w.FindName("Bench");
                 Check(grid.Children.Count==10 && app.engine.Current==103);
+                var delayBox=(CheckBox)w.FindName("DelaySwap");
+                var tip=(TextBlock)w.FindName("Tip");
+                Check(delayBox!=null && delayBox.IsChecked==true);
+                Check(tip.Text.Contains("延迟模式"));
+                ((IToggleProvider)new CheckBoxAutomationPeer(delayBox)).Toggle();
+                Check(delayBox.IsChecked==false && tip.Text.Contains("立即模式"));
+                ((IToggleProvider)new CheckBoxAutomationPeer(delayBox)).Toggle();
+                Check(delayBox.IsChecked==true && tip.Text.Contains("延迟模式"));
+
+                // Initial bench hero is already ready -> swaps immediately on click
                 var hero=(Button)grid.Children[0];
                 hero.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
                 Check(app.engine.Current==81);
+
+                // New hero 55 arrives on bench -> enters 3000ms cooldown -> clicking reserves & highlights in UI
+                long fakeNow=5000;
+                app.engine.NowMs=() => fakeNow;
+                var reserveGate=new TaskCompletionSource<bool>();
+                app.engine.DelayAsync=async (ms,ct) => {
+                    using (ct.Register(() => reserveGate.TrySetCanceled()))
+                        await reserveGate.Task;
+                };
+                app.engine.HandleEvent(new ClientEvent {
+                    Kind=EventKind.Select,
+                    Select=new Selection {
+                        localPlayerCellId=2, benchEnabled=true,
+                        myTeam=new[] { new Champion { cellId=2, championId=81 } },
+                        benchChampions=new[] { 103, 222, 99, 157, 22, 64, 51, 202, 45, 55 }
+                            .Select(id => new Champion { championId=id }).ToArray()
+                    }
+                });
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                Check(app.engine.CooldownRemainingMs(55)==3000);
+                var newHeroBtn=(Button)grid.Children[9];
+                newHeroBtn.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                Check(app.engine.Reserved==55 && tip.Text.Contains("已预约换为") &&
+                    newHeroBtn.ToolTip.ToString().Contains("已预约"));
+                Capture(w,"reserved");
+                // Clicking reserved hero again cancels reservation
+                newHeroBtn.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                Check(app.engine.Reserved==0 && tip.Text.Contains("延迟模式"));
+
                 var aram=(CheckBox)w.FindName("Aram");
                 Check(aram.IsChecked==false && ((CheckBox)w.FindName("Mayhem")).IsChecked==true);
                 ((IToggleProvider)new CheckBoxAutomationPeer(aram)).Toggle();
@@ -141,7 +182,7 @@ class WindowTests
                 ((TextBlock)w.FindName("Connection")).Text="未连接";
                 Capture(w,"offline");
                 Check(grid.Children.Count==0);
-                Console.WriteLine("PASS WPF window, bench, swap, switches, pin, disconnected state");
+                Console.WriteLine("PASS WPF window, DelaySwap switch, reservation UI, bench, swap, switches, pin, disconnected state");
                 result=0;
             }
             catch (Exception ex) { Console.Error.WriteLine(ex.ToString()); }
