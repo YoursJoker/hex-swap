@@ -1,6 +1,8 @@
 # 海克斯秒换
 
-在海克斯大乱斗和普通大乱斗中，点击候补英雄头像即可换人，也可以分模式自动接受对局。
+**无需等客户端的 3 秒倒计时结束，直接点击候补英雄头像，立即发起换人。**
+
+支持海克斯大乱斗和普通大乱斗，两种模式可分别设置自动接受对局。
 
 **[下载 HexSwap.exe](https://github.com/YoursJoker/hex-swap/releases/latest/download/HexSwap.exe)** · Windows 免安装，双击运行
 
@@ -16,7 +18,7 @@ Windows 11 和 Windows 10 1903 及以上版本已自带所需组件。若系统�
 | :---: | :---: |
 | ![换人前的候补席](docs/screenshots/bench-before.png) | ![换人后的操作记录](docs/screenshots/bench-after.png) |
 
-*截图使用演示数据。实际换人受客户端冷却和英雄可用性限制。*
+*截图使用演示数据。换人是否成功以服务器确认为准。*
 
 **已登录却显示[「未连接」](docs/screenshots/connection-permissions.png)？** 请检查游戏和工具的运行权限是否一致，优先都用普通权限运行。
 
