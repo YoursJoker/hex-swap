@@ -4,6 +4,8 @@
 
 支持海克斯大乱斗和普通大乱斗，两种模式可分别设置自动接受对局。
 
+换人和自动接受对局均通过英雄联盟客户端的本地接口（LCU API）完成，**不修改游戏文件，不向游戏进程注入代码**。
+
 **[下载 HexSwap.exe](https://github.com/YoursJoker/hex-swap/releases/latest/download/HexSwap.exe)** · Windows 免安装，双击运行
 
 Windows 11 和 Windows 10 1903 及以上版本已自带所需组件。若系统提示缺少 .NET Framework 4.8，可从[微软官网下载运行时](https://dotnet.microsoft.com/zh-cn/download/dotnet-framework/net48)。
