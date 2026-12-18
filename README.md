@@ -23,9 +23,9 @@ Windows 11 和 Windows 10 1903 及以上版本已自带所需组件。若系统�
 2. 排队前确认自动接受开关（默认**海克斯开启，普通大乱斗关闭**）以及候补席右上角的**延迟换人**开关和附加延迟范围（默认**开启，`120 ~ 200 ms`**）。
 3. 在游戏中完成初选，点击工具里的候补英雄头像，在底部查看预约与换人结果。
 
-| 换人前 · 阿狸 | 换人后 · 伊泽瑞尔 |
-| :---: | :---: |
-| ![换人前的候补席](docs/screenshots/bench-before.png) | ![换人后的操作记录](docs/screenshots/bench-after.png) |
+| 换人前 · 阿狸 | 预约冷却中 · 伊泽瑞尔 | 换人后 · 伊泽瑞尔 |
+| :---: | :---: | :---: |
+| ![换人前的候补席](docs/screenshots/bench-before.png) | ![预约冷却中的候补席](docs/screenshots/bench-reserved.png) | ![换人后的操作记录](docs/screenshots/bench-after.png) |
 
 *截图使用演示数据。换人是否成功以服务器确认为准。*
 
