@@ -22,6 +22,9 @@ Windows 11 和 Windows 10 1903 及以上版本已自带所需组件。若系统�
 
 *截图使用演示数据。换人是否成功以服务器确认为准。*
 
-**已登录却显示[「未连接」](docs/screenshots/connection-permissions.png)？** 请先退出 HexSwap，再右键点击 `HexSwap.exe`，尝试选择「以管理员身份运行」。
+> [!TIP]
+> **已登录却显示[「未连接」](docs/screenshots/connection-permissions.png)？**
+>
+> 请先退出 HexSwap，再右键点击 `HexSwap.exe`，尝试选择「以管理员身份运行」。
 
 第三方自动化可能带来账号处罚风险，请遵守所在区服的规则。
