@@ -1,7 +1,9 @@
 using System;
-using System.IO;
 using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 
@@ -9,10 +11,11 @@ namespace HexSwap
 {
     public sealed class Options
     {
-        public bool Mayhem {get;set;}
-        public bool Aram {get;set;}
-        public bool Pinned {get;set;}
-        public Options() { Mayhem = true; }
+        public bool Mayhem { get; set; }
+        public bool Aram { get; set; }
+        public bool Pinned { get; set; }
+        public bool DelaySwap { get; set; }
+        public Options() { Mayhem = true; DelaySwap = true; }
         public bool Enabled(int queue) { return queue == 2400 ? Mayhem : queue == 450 && Aram; }
 
         public static Options Read(string file)
@@ -24,8 +27,8 @@ namespace HexSwap
                 if (options != null) return options;
             }
             catch (Exception) { }
-            // Avoid accidentally enabling automation after a corrupt settings file.
-            return new Options {Mayhem = false};
+            // Avoid accidentally enabling automation or immediate swap after a corrupt settings file.
+            return new Options { Mayhem = false, DelaySwap = true };
         }
 
         public void Save(string file)
@@ -40,61 +43,335 @@ namespace HexSwap
     // UI operations and continuations run on the dispatcher. Only discovery and I/O leave it.
     internal sealed class Engine : IDisposable
     {
+        const int BenchCooldownMs = 3000;
+        const int SwapJitterMinMs = 120;
+        const int SwapJitterMaxMs = 200;
+        const int SwapThrottleMs = 1000;
+        const int AcceptDelayMinMs = 1200;
+        const int AcceptDelayMaxMs = 2800;
+        const int AcceptRetryBackoffMs = 1200;
+
         readonly Func<IClient> discover;
         readonly Options settings;
+        readonly Stopwatch clock = Stopwatch.StartNew();
+        readonly Random random = new Random();
+        readonly CancellationTokenSource stopCts = new CancellationTokenSource();
+        readonly Dictionary<int, long> benchReadyAt = new Dictionary<int, long>();
+
+        internal Func<long> NowMs;
+        internal Func<int, CancellationToken, Task> DelayAsync;
+        internal Func<int, int, int> NextRandom;
+        internal int WsRetryMs = 15000;
+
         IClient client;
         public IHeroAssets Assets { get { return client as IHeroAssets; } }
-        bool stopped, accepted;
-        int revision, attempts;
-        DateTime retryAfter;
+        bool stopped, accepted, accepting, benchInitialized, hasSwapped;
+        int revision, attempts, previousCurrent, reservationSeq;
+        long retryAfterMs, lastSwapAtMs, nextWsAttemptMs = long.MinValue;
+        CancellationTokenSource reservationCts, acceptCts;
+        Selection pendingSelect;
+
         public int Error = -5;
-        public int Current, Pending, Queue;
+        public int Current, Pending, Queue, Reserved;
         public int[] Bench = new int[0];
         public string Phase = "";
+        public bool UsingEvents { get; private set; }
         public Action Changed = delegate {};
-        public Action<string,bool> Log = delegate {};
-        public Func<int,string> Name = id => "#" + id;
+        public Action<string, bool> Log = delegate {};
+        public Func<int, string> Name = id => "#" + id;
         public bool Supported { get { return Queue == 450 || Queue == 2400; } }
 
         public Engine(Func<IClient> discover, Options settings)
         {
             this.discover = discover;
             this.settings = settings;
+            NowMs = () => clock.ElapsedMilliseconds;
+            DelayAsync = (ms, ct) => Task.Delay(ms, ct);
+            NextRandom = (min, max) => { lock (random) { return random.Next(min, max + 1); } };
+        }
+
+        public long CooldownRemainingMs(int id)
+        {
+            long readyAt;
+            if (!benchReadyAt.TryGetValue(id, out readyAt)) return 0;
+            long remaining = readyAt - NowMs();
+            return remaining > 0 ? remaining : 0;
+        }
+
+        public void CancelReservation()
+        {
+            if (Reserved != 0) ClearReservation("已取消预约" + Name(Reserved), false, true);
+        }
+
+        void ClearReservation(string message, bool error, bool notify)
+        {
+            if (Reserved == 0 && reservationCts == null) return;
+            Reserved = 0;
+            reservationSeq++;
+            var cts = reservationCts;
+            reservationCts = null;
+            if (cts != null)
+            {
+                try { cts.Cancel(); } catch (Exception) { }
+                cts.Dispose();
+            }
+            if (!stopped && !String.IsNullOrEmpty(message)) Log(message, error);
+            if (!stopped && notify) Changed();
+        }
+
+        void CancelAcceptWait()
+        {
+            var cts = acceptCts;
+            if (cts == null) return;
+            try { cts.Cancel(); } catch (Exception) { }
+        }
+
+        void ResetReadyCheck()
+        {
+            CancelAcceptWait();
+            attempts = 0;
+            accepted = false;
+            retryAfterMs = 0;
         }
 
         void SetRoster(Selection select)
         {
+            if (select == null)
+            {
+                Current = 0;
+                Bench = new int[0];
+                benchInitialized = false;
+                previousCurrent = 0;
+                benchReadyAt.Clear();
+                ClearReservation(null, false, false);
+                return;
+            }
             Champion me = null;
-            if (select != null && select.myTeam != null)
+            if (select.myTeam != null)
                 me = select.myTeam.FirstOrDefault(x => x.cellId == select.localPlayerCellId);
-            Current = me == null ? 0 : me.championId;
-            Bench = select == null || select.benchEnabled == false || select.benchChampions == null
-                ? new int[0] : select.benchChampions.Select(x => x.championId)
-                    .Where(id => id > 0 && id != Current).Distinct().ToArray();
+            int nextCurrent = me == null ? 0 : me.championId;
+            int[] nextBench = select.benchEnabled == false || select.benchChampions == null
+                ? new int[0]
+                : select.benchChampions.Select(x => x.championId)
+                    .Where(id => id > 0 && id != nextCurrent).Distinct().ToArray();
+
+            long now = NowMs();
+            if (!benchInitialized)
+            {
+                // Heroes already sitting on the bench on our first ChampSelect frame are treated as ready.
+                benchInitialized = true;
+                benchReadyAt.Clear();
+                foreach (int id in nextBench) benchReadyAt[id] = now;
+            }
+            else
+            {
+                var present = new HashSet<int>(nextBench);
+                foreach (int stale in benchReadyAt.Keys.Where(id => !present.Contains(id)).ToArray())
+                    benchReadyAt.Remove(stale);
+                foreach (int id in nextBench)
+                {
+                    if (benchReadyAt.ContainsKey(id)) continue;
+                    // Original owner has no 3s lock when putting their own previous hero onto the bench.
+                    benchReadyAt[id] = previousCurrent > 0 && id == previousCurrent ? now : now + BenchCooldownMs;
+                }
+            }
+
+            Current = nextCurrent;
+            Bench = nextBench;
+            previousCurrent = nextCurrent;
+
+            if (Reserved != 0 && !Bench.Contains(Reserved))
+                ClearReservation(Name(Reserved) + "已离开候补席，已取消预约", true, false);
         }
 
-        async Task MaybeAccept(int queue)
+        async Task SafeDelay(int ms, CancellationToken token)
         {
-            if (!settings.Enabled(queue) || accepted || attempts >= 2 || DateTime.UtcNow < retryAfter) return;
-            ReadyCheck ready = await client.Ready();
-            if (stopped || ready == null || ready.state != "InProgress" || ready.playerResponse != "None") return;
-            // Revalidate queue and switch after the asynchronous check.
-            Flow latest = await client.GameFlow();
-            if (stopped || latest == null || latest.phase != "ReadyCheck" ||
-                latest.QueueId() != queue || !settings.Enabled(queue)) return;
-            attempts++;
+            if (ms <= 0 || stopped || token.IsCancellationRequested) return;
+            try { await DelayAsync(ms, token); }
+            catch (OperationCanceledException) { }
+        }
+
+        async Task MaybeAccept(int queue, ReadyCheck initialReady)
+        {
+            if (stopped || accepting || !settings.Enabled(queue) || accepted ||
+                attempts >= 2 || NowMs() < retryAfterMs)
+                return;
+
+            accepting = true;
+            var cts = CancellationTokenSource.CreateLinkedTokenSource(stopCts.Token);
+            acceptCts = cts;
             try
             {
-                await client.Accept();
-                accepted = true;
-                Log("已自动接受" + (queue == 2400 ? "海克斯大乱斗" : "普通大乱斗"),false);
+                ReadyCheck ready = initialReady ?? await client.Ready();
+                if (stopped || cts.IsCancellationRequested || ready == null ||
+                    ready.state != "InProgress" || ready.playerResponse != "None")
+                    return;
+
+                int waitMs = NextRandom(AcceptDelayMinMs, AcceptDelayMaxMs);
+                if (waitMs > 0)
+                {
+                    try { await DelayAsync(waitMs, cts.Token); }
+                    catch (OperationCanceledException) { return; }
+                }
+                if (stopped || cts.IsCancellationRequested || !settings.Enabled(queue)) return;
+
+                // Revalidate ReadyCheck, GameFlow, queue and toggle after the human-like delay.
+                ReadyCheck latestReady = await client.Ready();
+                if (stopped || cts.IsCancellationRequested || latestReady == null ||
+                    latestReady.state != "InProgress" || latestReady.playerResponse != "None")
+                    return;
+
+                Flow latestFlow = await client.GameFlow();
+                if (stopped || cts.IsCancellationRequested || latestFlow == null ||
+                    latestFlow.phase != "ReadyCheck" || latestFlow.QueueId() != queue || !settings.Enabled(queue))
+                    return;
+
+                attempts++;
+                try
+                {
+                    await client.Accept();
+                    accepted = true;
+                    Log("已自动接受" + (queue == 2400 ? "海克斯大乱斗" : "普通大乱斗"), false);
+                }
+                catch (Exception ex)
+                {
+                    var failure = ex as ClientError;
+                    if (failure != null && failure.Code < 500) attempts = 2;
+                    retryAfterMs = NowMs() + AcceptRetryBackoffMs;
+                    Log("自动接受未确认，请查看客户端", true);
+                }
+            }
+            finally
+            {
+                if (acceptCts == cts) acceptCts = null;
+                cts.Dispose();
+                accepting = false;
+            }
+        }
+
+        async Task AcceptFromEvent(int queue, ReadyCheck initialReady)
+        {
+            try
+            {
+                await MaybeAccept(queue, initialReady);
+                if (!stopped && !accepted && attempts > 0 && attempts < 2 &&
+                    Phase == "ReadyCheck" && Queue == queue && settings.Enabled(queue))
+                {
+                    long wait = retryAfterMs - NowMs();
+                    if (wait > 0) await SafeDelay((int)Math.Min(wait, Int32.MaxValue), stopCts.Token);
+                    if (!stopped && !accepted && attempts < 2 &&
+                        Phase == "ReadyCheck" && Queue == queue && settings.Enabled(queue))
+                        await MaybeAccept(queue, null);
+                }
+            }
+            catch (ClientError) { }
+            catch (Exception) { }
+        }
+
+        internal void HandleEvent(ClientEvent ev)
+        {
+            if (stopped || ev == null) return;
+            if (ev.Kind == EventKind.Flow)
+            {
+                Error = 0;
+                if (ev.Deleted || ev.Flow == null)
+                {
+                    Queue = 0;
+                    Phase = "None";
+                }
+                else
+                {
+                    Queue = ev.Flow.QueueId();
+                    Phase = ev.Flow.phase ?? "None";
+                }
+
+                if (Phase != "ChampSelect" || !Supported)
+                {
+                    pendingSelect = null;
+                    SetRoster(null);
+                }
+                else if (pendingSelect != null && Pending == 0)
+                {
+                    var cached = pendingSelect;
+                    pendingSelect = null;
+                    SetRoster(cached);
+                }
+
+                if (Phase != "ReadyCheck") ResetReadyCheck();
+                Changed();
+                if (Phase == "ReadyCheck")
+                {
+                    var _ = AcceptFromEvent(Queue, null);
+                }
+                return;
+            }
+
+            if (ev.Kind == EventKind.Select)
+            {
+                if (ev.Deleted || ev.Select == null)
+                {
+                    pendingSelect = null;
+                    if (Pending == 0)
+                    {
+                        SetRoster(null);
+                        Changed();
+                    }
+                    return;
+                }
+                if (Pending != 0) return;
+                if (Phase == "ChampSelect" && Supported)
+                {
+                    Error = 0;
+                    pendingSelect = null;
+                    SetRoster(ev.Select);
+                    Changed();
+                }
+                else if (Phase != "ChampSelect")
+                {
+                    // Guard against ChampSelect event arriving slightly ahead of GameFlow event.
+                    pendingSelect = ev.Select;
+                }
+                return;
+            }
+
+            if (ev.Kind == EventKind.Ready)
+            {
+                if (ev.Deleted || ev.Ready == null ||
+                    ev.Ready.state != "InProgress" || ev.Ready.playerResponse != "None")
+                {
+                    CancelAcceptWait();
+                    return;
+                }
+                if (Phase == "ReadyCheck")
+                {
+                    var _ = AcceptFromEvent(Queue, ev.Ready);
+                }
+            }
+        }
+
+        async Task<bool> EnsureClient()
+        {
+            if (client != null) return true;
+            try
+            {
+                var next = await Task.Run(discover);
+                if (stopped) { next.Dispose(); return false; }
+                client = next;
+                nextWsAttemptMs = long.MinValue;
+                return true;
             }
             catch (Exception ex)
             {
+                if (stopped) return false;
                 var failure = ex as ClientError;
-                if (failure != null && failure.Code < 500) attempts = 2;
-                retryAfter = DateTime.UtcNow.AddMilliseconds(1200);
-                Log("自动接受未确认，请查看客户端",true);
+                Error = failure == null ? -6 : failure.Code;
+                Phase = "";
+                Queue = 0;
+                pendingSelect = null;
+                SetRoster(null);
+                ResetReadyCheck();
+                Changed();
+                return false;
             }
         }
 
@@ -121,15 +398,11 @@ namespace HexSwap
                 Error = 0;
                 Queue = queue;
                 Phase = phase;
+                pendingSelect = null;
                 SetRoster(select);
                 Changed();
-                if (phase == "ReadyCheck") await MaybeAccept(queue);
-                else
-                {
-                    attempts = 0;
-                    accepted = false;
-                    retryAfter = DateTime.MinValue;
-                }
+                if (phase == "ReadyCheck") await MaybeAccept(queue, null);
+                else ResetReadyCheck();
             }
             catch (Exception ex)
             {
@@ -138,7 +411,9 @@ namespace HexSwap
                 Error = failure == null ? -6 : failure.Code;
                 Phase = "";
                 Queue = 0;
+                pendingSelect = null;
                 SetRoster(null);
+                ResetReadyCheck();
                 if (Error == 404) { Error = 0; Phase = "None"; }
                 else if (client != null) { client.Dispose(); client = null; }
                 Changed();
@@ -148,33 +423,109 @@ namespace HexSwap
         public async Task<bool> Swap(int id)
         {
             if (stopped || client == null || Pending != 0 || !Supported ||
-                Phase != "ChampSelect" || Current <= 0 || !Bench.Contains(id)) return false;
+                Phase != "ChampSelect" || Current <= 0 || !Bench.Contains(id))
+                return false;
+
+            if (Reserved == id)
+            {
+                ClearReservation("已取消预约" + Name(id), false, true);
+                return false;
+            }
+
+            long readyAt;
+            if (settings.DelaySwap && benchReadyAt.TryGetValue(id, out readyAt) && readyAt > NowMs())
+            {
+                ClearReservation(null, false, false);
+                int jitter = NextRandom(SwapJitterMinMs, SwapJitterMaxMs);
+                long waitMs = readyAt + jitter - NowMs();
+                if (waitMs < 0) waitMs = 0;
+
+                int seq = ++reservationSeq;
+                var cts = CancellationTokenSource.CreateLinkedTokenSource(stopCts.Token);
+                reservationCts = cts;
+                Reserved = id;
+                Log("已预约换为" + Name(id) + "，等待冷却…", false);
+                Changed();
+                try
+                {
+                    if (waitMs > 0)
+                        await DelayAsync((int)Math.Min(waitMs, Int32.MaxValue), cts.Token);
+                }
+                catch (OperationCanceledException)
+                {
+                    return false;
+                }
+                finally
+                {
+                    if (reservationSeq == seq)
+                    {
+                        Reserved = 0;
+                        if (reservationCts == cts) reservationCts = null;
+                        cts.Dispose();
+                        if (!stopped) Changed();
+                    }
+                }
+                if (stopped || seq != reservationSeq || client == null || Pending != 0 ||
+                    !Supported || Phase != "ChampSelect" || Current <= 0 || !Bench.Contains(id))
+                    return false;
+                return await ExecuteSwap(id);
+            }
+
+            if (Reserved != 0) ClearReservation(null, false, true);
+            return await ExecuteSwap(id);
+        }
+
+        async Task<bool> ExecuteSwap(int id)
+        {
+            if (stopped || client == null || Pending != 0 || !Supported ||
+                Phase != "ChampSelect" || Current <= 0 || !Bench.Contains(id))
+                return false;
+
+            long now = NowMs();
+            if (hasSwapped && now - lastSwapAtMs < SwapThrottleMs)
+            {
+                Log("操作过快，请稍后再试", true);
+                return false;
+            }
+            hasSwapped = true;
+            lastSwapAtMs = now;
             revision++;
             Pending = id;
             Changed();
             try
             {
-                await client.Swap(id);
-                // Only confirm the exchange once the new hero belongs to this player's cell.
-                foreach (var delay in new[] {0,100,220,400})
+                try
                 {
-                    if (delay != 0) await Task.Delay(delay);
+                    await client.Swap(id);
+                }
+                finally
+                {
+                    lastSwapAtMs = NowMs();
+                }
+                // Only confirm the exchange once the new hero belongs to this player's cell.
+                foreach (var delay in new[] { 0, 100, 220, 400 })
+                {
+                    if (delay != 0)
+                    {
+                        try { await DelayAsync(delay, stopCts.Token); }
+                        catch (OperationCanceledException) { return false; }
+                    }
                     if (stopped) return false;
                     var session = await client.Select();
                     if (stopped) return false;
                     SetRoster(session);
                     if (Current == id)
                     {
-                        Log("已换到" + Name(id),false);
+                        Log("已换到" + Name(id), false);
                         return true;
                     }
                     if (!Bench.Contains(id)) break;
                 }
-                Log("未确认换到" + Name(id) + "，请查看客户端",true);
+                Log("未确认换到" + Name(id) + "，请查看客户端", true);
             }
             catch (Exception)
             {
-                if (!stopped) Log("未能换到" + Name(id) + "，请检查候补席或换人冷却",true);
+                if (!stopped) Log("未能换到" + Name(id) + "，请检查候补席或换人冷却", true);
             }
             finally
             {
@@ -185,20 +536,107 @@ namespace HexSwap
             return false;
         }
 
+        internal int PollIntervalMs()
+        {
+            if (client == null) return 4000;
+            if (Phase == "ChampSelect") return 1000;
+            if (Phase == "Matchmaking" || Phase == "ReadyCheck") return 1500;
+            if (Phase == "InProgress" || Phase == "GameStart" || Phase == "Reconnect") return 10000;
+            return 3000;
+        }
+
         public async Task Run()
         {
             while (!stopped)
             {
+                if (client == null)
+                {
+                    if (!await EnsureClient())
+                    {
+                        await SafeDelay(4000, stopCts.Token);
+                        continue;
+                    }
+                }
+
+                var eventClient = client as IEventClient;
+                if (eventClient != null && NowMs() >= nextWsAttemptMs)
+                {
+                    IClientEventStream stream = null;
+                    try
+                    {
+                        stream = await eventClient.OpenEvents(stopCts.Token);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        if (stream != null) stream.Dispose();
+                        break;
+                    }
+                    catch (Exception)
+                    {
+                        if (stream != null) stream.Dispose();
+                        stream = null;
+                        nextWsAttemptMs = NowMs() + WsRetryMs;
+                    }
+
+                    if (stopped)
+                    {
+                        if (stream != null) stream.Dispose();
+                        break;
+                    }
+
+                    if (stream != null)
+                    {
+                        UsingEvents = true;
+                        try
+                        {
+                            // Pull initial snapshot via HTTP once subscribed, then rely purely on WS events.
+                            await Poll();
+                            if (!stopped && client != null)
+                            {
+                                while (!stopped)
+                                {
+                                    ClientEvent ev = await stream.Next(stopCts.Token);
+                                    if (ev == null || stopped) break;
+                                    HandleEvent(ev);
+                                }
+                            }
+                        }
+                        catch (OperationCanceledException) { }
+                        catch (Exception) { }
+                        finally
+                        {
+                            UsingEvents = false;
+                            stream.Dispose();
+                        }
+
+                        if (stopped) break;
+                        nextWsAttemptMs = NowMs() + WsRetryMs;
+                        if (client == null)
+                        {
+                            await SafeDelay(4000, stopCts.Token);
+                            continue;
+                        }
+                        await Poll();
+                        if (stopped) break;
+                        await SafeDelay(PollIntervalMs(), stopCts.Token);
+                        continue;
+                    }
+                }
+
                 await Poll();
                 if (stopped) break;
-                await Task.Delay(client == null ? 4000 : Phase == "ChampSelect" ? 180 :
-                    Phase == "Matchmaking" || Phase == "ReadyCheck" ? 450 : 1200);
+                await SafeDelay(PollIntervalMs(), stopCts.Token);
             }
         }
 
         public void Dispose()
         {
+            if (stopped) return;
             stopped = true;
+            ClearReservation(null, false, false);
+            CancelAcceptWait();
+            try { stopCts.Cancel(); } catch (Exception) { }
+            stopCts.Dispose();
             if (client != null) client.Dispose();
         }
     }
