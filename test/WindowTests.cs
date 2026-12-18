@@ -131,13 +131,50 @@ class WindowTests
                 Capture(w,"swapped");
 
                 var delayBox=(CheckBox)w.FindName("DelaySwap");
+                var delayRange=(StackPanel)w.FindName("DelayRange");
+                var delayMin=(TextBox)w.FindName("DelayMin");
+                var delayMax=(TextBox)w.FindName("DelayMax");
                 var tip=(TextBlock)w.FindName("Tip");
                 Check(delayBox!=null && delayBox.IsChecked==true);
-                Check(tip.Text.Contains("延迟模式"));
+                Check(delayRange!=null && delayRange.IsEnabled && delayMin.Text=="120" && delayMax.Text=="200");
+                Check(tip.Text.Contains("延迟模式") && tip.Text.Contains("+120~200ms"));
+                // Layout check: window size preserved and DelayRange fits inside window bounds without clipping
+                w.UpdateLayout();
+                var rangePos = delayRange.TranslatePoint(new Point(0,0), w);
+                Check((int)w.ActualWidth==466 && (int)w.ActualHeight==528 &&
+                    rangePos.X > 0 && rangePos.X + delayRange.ActualWidth <= w.ActualWidth - 10);
+
+                // Disabling DelaySwap disables DelayRange inputs
                 ((IToggleProvider)new CheckBoxAutomationPeer(delayBox)).Toggle();
-                Check(delayBox.IsChecked==false && tip.Text.Contains("立即模式"));
+                Check(delayBox.IsChecked==false && !delayRange.IsEnabled && !delayMin.IsEnabled && !delayMax.IsEnabled &&
+                    tip.Text.Contains("立即模式"));
                 ((IToggleProvider)new CheckBoxAutomationPeer(delayBox)).Toggle();
-                Check(delayBox.IsChecked==true && tip.Text.Contains("延迟模式"));
+                Check(delayBox.IsChecked==true && delayRange.IsEnabled && tip.Text.Contains("延迟模式"));
+
+                // Editing DelayMin/DelayMax normalizes, updates Tip, and persists to settings.json
+                var tempSettings=Path.Combine(Path.GetFullPath("output"),"settings-"+Guid.NewGuid().ToString("N")+".json");
+                app.SettingsFile=tempSettings;
+                try
+                {
+                    delayMin.Text="350";
+                    delayMax.Text="150";
+                    delayMax.RaiseEvent(new RoutedEventArgs(UIElement.LostFocusEvent));
+                    Check(delayMin.Text=="150" && delayMax.Text=="350" &&
+                        app.options.DelayMinMs==150 && app.options.DelayMaxMs==350 &&
+                        tip.Text.Contains("+150~350ms"));
+                    var persisted=Options.Read(tempSettings);
+                    Check(persisted.DelayMinMs==150 && persisted.DelayMaxMs==350);
+
+                    delayMin.Text="180";
+                    delayMax.Text="180";
+                    delayMax.RaiseEvent(new RoutedEventArgs(UIElement.LostFocusEvent));
+                    Check(tip.Text.Contains("+180ms") && Options.Read(tempSettings).DelayMinMs==180);
+                }
+                finally
+                {
+                    app.SettingsFile=null;
+                    if (File.Exists(tempSettings)) File.Delete(tempSettings);
+                }
 
                 // New hero 55 arrives on bench -> enters 3000ms cooldown -> clicking reserves & highlights in UI
                 long fakeNow=5000;

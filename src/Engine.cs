@@ -11,12 +11,39 @@ namespace HexSwap
 {
     public sealed class Options
     {
+        public const int DefaultDelayMinMs = 120;
+        public const int DefaultDelayMaxMs = 200;
+        public const int DelayLimitMinMs = 0;
+        public const int DelayLimitMaxMs = 1000;
+
         public bool Mayhem { get; set; }
         public bool Aram { get; set; }
         public bool Pinned { get; set; }
         public bool DelaySwap { get; set; }
-        public Options() { Mayhem = true; DelaySwap = true; }
+        public int DelayMinMs { get; set; }
+        public int DelayMaxMs { get; set; }
+        public Options()
+        {
+            Mayhem = true;
+            DelaySwap = true;
+            DelayMinMs = DefaultDelayMinMs;
+            DelayMaxMs = DefaultDelayMaxMs;
+        }
         public bool Enabled(int queue) { return queue == 2400 ? Mayhem : queue == 450 && Aram; }
+
+        public void Normalize()
+        {
+            if (DelayMinMs < DelayLimitMinMs) DelayMinMs = DelayLimitMinMs;
+            else if (DelayMinMs > DelayLimitMaxMs) DelayMinMs = DelayLimitMaxMs;
+            if (DelayMaxMs < DelayLimitMinMs) DelayMaxMs = DelayLimitMinMs;
+            else if (DelayMaxMs > DelayLimitMaxMs) DelayMaxMs = DelayLimitMaxMs;
+            if (DelayMinMs > DelayMaxMs)
+            {
+                int swap = DelayMinMs;
+                DelayMinMs = DelayMaxMs;
+                DelayMaxMs = swap;
+            }
+        }
 
         public static Options Read(string file)
         {
@@ -24,7 +51,11 @@ namespace HexSwap
             try
             {
                 var options = new JavaScriptSerializer().Deserialize<Options>(File.ReadAllText(file));
-                if (options != null) return options;
+                if (options != null)
+                {
+                    options.Normalize();
+                    return options;
+                }
             }
             catch (Exception) { }
             // Avoid accidentally enabling automation or immediate swap after a corrupt settings file.
@@ -33,6 +64,7 @@ namespace HexSwap
 
         public void Save(string file)
         {
+            Normalize();
             Directory.CreateDirectory(Path.GetDirectoryName(file));
             File.WriteAllText(file + ".tmp", new JavaScriptSerializer().Serialize(this));
             if (File.Exists(file)) File.Replace(file + ".tmp", file, null);
@@ -44,8 +76,6 @@ namespace HexSwap
     internal sealed class Engine : IDisposable
     {
         const int BenchCooldownMs = 3000;
-        const int SwapJitterMinMs = 120;
-        const int SwapJitterMaxMs = 200;
         const int SwapThrottleMs = 1000;
         const int AcceptDelayMinMs = 1200;
         const int AcceptDelayMaxMs = 2800;
@@ -436,7 +466,10 @@ namespace HexSwap
             if (settings.DelaySwap && benchReadyAt.TryGetValue(id, out readyAt) && readyAt > NowMs())
             {
                 ClearReservation(null, false, false);
-                int jitter = NextRandom(SwapJitterMinMs, SwapJitterMaxMs);
+                settings.Normalize();
+                int minMs = settings.DelayMinMs;
+                int maxMs = settings.DelayMaxMs;
+                int jitter = minMs == maxMs ? minMs : NextRandom(minMs, maxMs);
                 long waitMs = readyAt + jitter - NowMs();
                 if (waitMs < 0) waitMs = 0;
 

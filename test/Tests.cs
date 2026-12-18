@@ -423,13 +423,47 @@ class Tests : Demo
             Assert(app.Reserved == 0 && !await res51 && app.CooldownRemainingMs(51) == 0,
                 "leaving ChampSelect cancels reservation and clears bench cooldown tracking");
 
-            // 12. DelaySwap = false (Immediate Mode) swaps newly added hero immediately (still honoring 1000ms throttle)
+            // 12. Custom DelayMinMs/DelayMaxMs, equal fixed offset, 0ms, and live normalization
             Session.phase = "ChampSelect";
             Heroes = new[] { 103, 81 };
             await app.Poll();
-            Heroes = new[] { 103, 81, 64 };
+            Heroes = new[] { 103, 81, 64, 55, 45 };
             await app.Poll();
             Assert(app.CooldownRemainingMs(64) == 3000, "hero 64 tracked at 3000ms cooldown");
+
+            // Custom range [80, 320]
+            prefs.DelayMinMs = 80; prefs.DelayMaxMs = 320;
+            forcedJitter = 275;
+            recordedDelays.Clear();
+            delayGate = new TaskCompletionSource<bool>();
+            var customRes = app.Swap(64);
+            Assert(app.Reserved == 64 && lastRandMin == 80 && lastRandMax == 320 && recordedDelays[0] == 3000 + 275,
+                "custom DelayMinMs/DelayMaxMs range applied to reservation");
+            Assert(!await app.Swap(64) && !await customRes, "custom reservation cancelled cleanly");
+
+            // Equal min == max -> fixed offset (ignores RNG)
+            prefs.DelayMinMs = 150; prefs.DelayMaxMs = 150;
+            lastRandMin = -1; lastRandMax = -1;
+            recordedDelays.Clear();
+            delayGate = new TaskCompletionSource<bool>();
+            var fixedRes = app.Swap(55);
+            Assert(app.Reserved == 55 && lastRandMin == -1 && recordedDelays[0] == 3000 + 150,
+                "equal DelayMinMs==DelayMaxMs triggers at fixed offset");
+            Assert(!await app.Swap(55) && !await fixedRes, "fixed reservation cancelled cleanly");
+
+            // Unsorted + out-of-range values normalized live (1500, -20) -> [0, 1000]
+            prefs.DelayMinMs = 1500; prefs.DelayMaxMs = -20;
+            forcedJitter = 420;
+            recordedDelays.Clear();
+            delayGate = new TaskCompletionSource<bool>();
+            var normRes = app.Swap(45);
+            Assert(prefs.DelayMinMs == 0 && prefs.DelayMaxMs == 1000 &&
+                lastRandMin == 0 && lastRandMax == 1000 && recordedDelays[0] == 3000 + 420,
+                "unsorted/out-of-range delay bounds clamped and normalized live");
+            Assert(!await app.Swap(45) && !await normRes, "normalized reservation cancelled cleanly");
+
+            // 13. DelaySwap = false (Immediate Mode) swaps newly added hero immediately (still honoring 1000ms throttle)
+            prefs.DelayMinMs = 120; prefs.DelayMaxMs = 200;
             prefs.DelaySwap = false;
             delayGate = null;
             Assert(await app.Swap(64) && app.Current == 64 && swaps == 5,
@@ -515,24 +549,44 @@ class Tests : Demo
     async Task Run()
     {
         var prefs = new Options();
-        Assert(prefs.Mayhem && !prefs.Aram && prefs.DelaySwap, "defaults include DelaySwap=true");
+        Assert(prefs.Mayhem && !prefs.Aram && prefs.DelaySwap &&
+            prefs.DelayMinMs == 120 && prefs.DelayMaxMs == 200,
+            "defaults include DelaySwap=true and DelayMinMs/DelayMaxMs=120/200");
         var config = Path.GetTempFileName();
         try
         {
             prefs.DelaySwap = false;
+            prefs.DelayMinMs = 80;
+            prefs.DelayMaxMs = 260;
             prefs.Save(config);
             var saved = Options.Read(config);
-            Assert(saved.Mayhem && !saved.Aram && !saved.DelaySwap, "save and reload DelaySwap=false");
+            Assert(saved.Mayhem && !saved.Aram && !saved.DelaySwap &&
+                saved.DelayMinMs == 80 && saved.DelayMaxMs == 260,
+                "save and reload DelaySwap and custom DelayMinMs/DelayMaxMs");
 
-            // Legacy settings.json without DelaySwap field must default DelaySwap=true
+            // Normalization: min > max and out-of-range clamping on Read/Save
+            File.WriteAllText(config, "{\"DelayMinMs\":350,\"DelayMaxMs\":150}");
+            var swappedRange = Options.Read(config);
+            Assert(swappedRange.DelayMinMs == 150 && swappedRange.DelayMaxMs == 350,
+                "Options.Read normalizes min > max");
+
+            File.WriteAllText(config, "{\"DelayMinMs\":-50,\"DelayMaxMs\":5000}");
+            var clamped = Options.Read(config);
+            Assert(clamped.DelayMinMs == 0 && clamped.DelayMaxMs == 1000,
+                "Options.Read clamps delay bounds to [0, 1000]");
+
+            // Legacy settings.json without DelaySwap/DelayMinMs/DelayMaxMs defaults cleanly
             File.WriteAllText(config, "{\"Mayhem\":true,\"Aram\":true,\"Pinned\":true}");
             var legacy = Options.Read(config);
-            Assert(legacy.Mayhem && legacy.Aram && legacy.Pinned && legacy.DelaySwap,
-                "legacy settings without DelaySwap default to true");
+            Assert(legacy.Mayhem && legacy.Aram && legacy.Pinned && legacy.DelaySwap &&
+                legacy.DelayMinMs == 120 && legacy.DelayMaxMs == 200,
+                "legacy settings without delay fields default to true and 120/200");
 
             File.WriteAllText(config, "{");
             var corrupt = Options.Read(config);
-            Assert(!corrupt.Mayhem && corrupt.DelaySwap, "corrupt config fails closed with DelaySwap=true");
+            Assert(!corrupt.Mayhem && corrupt.DelaySwap &&
+                corrupt.DelayMinMs == 120 && corrupt.DelayMaxMs == 200,
+                "corrupt config fails closed with DelaySwap=true and 120/200");
         }
         finally { File.Delete(config); }
 

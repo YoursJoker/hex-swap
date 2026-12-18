@@ -15,8 +15,8 @@ using Path = System.IO.Path;
 
 [assembly: AssemblyTitle("海克斯秒换")]
 [assembly: AssemblyProduct("HexSwap")]
-[assembly: AssemblyVersion("1.1.0.0")]
-[assembly: AssemblyFileVersion("1.1.0.0")]
+[assembly: AssemblyVersion("1.1.1.0")]
+[assembly: AssemblyFileVersion("1.1.1.0")]
 
 namespace HexSwap
 {
@@ -26,9 +26,10 @@ namespace HexSwap
         readonly Dictionary<int,Action> refreshButtons = new Dictionary<int,Action>();
         readonly string file = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "HexSwap", "settings.json");
+        internal string SettingsFile { get; set; }
         internal readonly Window window;
         internal readonly Engine engine;
-        readonly Options options;
+        internal readonly Options options;
         readonly bool demo;
         string previousRoster = "", lastStatus = "";
         int previousHero = -1, previousReserved = -1;
@@ -119,21 +120,72 @@ namespace HexSwap
                 bool on = delaySwap.IsChecked == true;
                 options.DelaySwap = on;
                 if (!on) engine.CancelReservation();
+                UpdateDelayControls();
                 Log(on ? "已切换为延迟换人（默认）" : "已切换为立即换人",false);
                 Save();
                 Render();
             };
             delaySwap.Checked += onDelayToggle;
             delaySwap.Unchecked += onDelayToggle;
+            foreach (string key in new[]{"DelayMin","DelayMax"})
+            {
+                var box = Find<TextBox>(key);
+                box.Text = (key=="DelayMin" ? options.DelayMinMs : options.DelayMaxMs).ToString();
+                box.PreviewTextInput += delegate(object s,TextCompositionEventArgs e) {
+                    e.Handled = String.IsNullOrEmpty(e.Text) || e.Text.Any(ch => !Char.IsDigit(ch));
+                };
+                box.PreviewKeyDown += delegate(object s,KeyEventArgs e) {
+                    if (e.Key == Key.Space) { e.Handled = true; return; }
+                    if (e.Key == Key.Enter) { CommitDelayRange(); Keyboard.ClearFocus(); e.Handled = true; }
+                };
+                DataObject.AddPastingHandler(box, delegate(object s,DataObjectPastingEventArgs e) {
+                    if (!e.DataObject.GetDataPresent(typeof(string))) { e.CancelCommand(); return; }
+                    var pasted = (e.DataObject.GetData(typeof(string)) as string ?? "").Trim();
+                    if (pasted.Length == 0 || pasted.Any(ch => !Char.IsDigit(ch))) e.CancelCommand();
+                });
+                box.LostFocus += delegate { CommitDelayRange(); };
+            }
+            UpdateDelayControls();
             Log(demo ? "演示模式，不会操作客户端" : "第三方自动化可能带来账号风险，详见使用说明",false);
             Render();
         }
 
         void Save()
         {
-            if (demo) return;
-            try { options.Save(file); }
+            string target = SettingsFile ?? (demo ? null : file);
+            if (target == null) return;
+            try { options.Save(target); }
             catch (Exception) { Log("无法保存，设置仅在本次运行有效",true); }
+        }
+
+        void UpdateDelayControls()
+        {
+            var range = Find<StackPanel>("DelayRange");
+            range.IsEnabled = options.DelaySwap;
+            range.Opacity = options.DelaySwap ? 1 : .45;
+        }
+
+        void CommitDelayRange()
+        {
+            var minBox = Find<TextBox>("DelayMin");
+            var maxBox = Find<TextBox>("DelayMax");
+            int minVal, maxVal;
+            if (!Int32.TryParse((minBox.Text ?? "").Trim(), out minVal)) minVal = options.DelayMinMs;
+            if (!Int32.TryParse((maxBox.Text ?? "").Trim(), out maxVal)) maxVal = options.DelayMaxMs;
+            int oldMin = options.DelayMinMs, oldMax = options.DelayMaxMs;
+            options.DelayMinMs = minVal;
+            options.DelayMaxMs = maxVal;
+            options.Normalize();
+            minBox.Text = options.DelayMinMs.ToString();
+            maxBox.Text = options.DelayMaxMs.ToString();
+            if (options.DelayMinMs != oldMin || options.DelayMaxMs != oldMax)
+            {
+                Log(options.DelayMinMs == options.DelayMaxMs
+                    ? "已设置附加延迟为 " + options.DelayMinMs + "ms"
+                    : "已设置附加延迟为 " + options.DelayMinMs + "~" + options.DelayMaxMs + "ms", false);
+                Save();
+                Render();
+            }
         }
 
         void UpdatePin()
@@ -160,7 +212,7 @@ namespace HexSwap
         {
             MessageBox.Show(window,
                 "仅在海克斯大乱斗与普通大乱斗中工作。自动接受开关分别控制两种模式，最小化仍有效，关闭窗口即可停止。\n\n" +
-                "换人模式默认开启「延迟换人」：点击刚上架冷却中的候补英雄会自动预约，满 3 秒冷却后再随机延迟 120~200 毫秒发起换人（再次点击可取消预约）；关闭开关可切换为「立即换人」。连续换人受 1 秒最小间隔节流限制。\n\n" +
+                "换人模式默认开启「延迟换人」：点击刚上架冷却中的候补英雄会自动预约，满 3 秒冷却后再随机叠加可配置的附加延迟（默认 120~200 毫秒，支持在 0~1000 毫秒间手动调整；上下限相等时按固定偏移触发；再次点击可取消预约）。关闭开关可切换为「立即换人」。连续换人受 1 秒最小间隔节流限制。\n\n" +
                 "先在游戏里选择初始英雄，再点候补席头像。实际换人结果以客户端为准。\n\n" +
                 "英雄名称和头像自动跟随本机游戏客户端更新。读取失败时优先使用缓存，其次使用内置资料。\n\n" +
                 "若提示权限不足，请用相同权限运行客户端和工具。客户端更新可能导致连接失败。第三方自动化可能违反游戏规则，带来账号处罚风险。\n\n" +
@@ -248,7 +300,11 @@ namespace HexSwap
             else if (engine.Reserved!=0) { tip.Text="已预约换为 " + Name(engine.Reserved) + "，等待冷却…（再次点击取消）"; tip.Foreground=Gold; }
             else if (engine.Current>0)
             {
-                tip.Text=options.DelaySwap ? "点击头像换英雄（延迟模式：新上架等冷却）" : "点击头像立即换英雄（立即模式）";
+                tip.Text=options.DelaySwap
+                    ? (options.DelayMinMs==options.DelayMaxMs
+                        ? "点击头像换英雄（延迟模式：冷却后 +" + options.DelayMinMs + "ms）"
+                        : "点击头像换英雄（延迟模式：冷却后 +" + options.DelayMinMs + "~" + options.DelayMaxMs + "ms）")
+                    : "点击头像立即换英雄（立即模式）";
                 tip.Foreground=Dim;
             }
             else { tip.Text="请先在游戏中选择初始英雄"; tip.Foreground=Gold; }
