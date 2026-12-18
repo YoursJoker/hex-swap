@@ -52,9 +52,14 @@ namespace HexSwap
         public string type { get; set; }
         public bool? completed { get; set; }
     }
+    public class SelectionTimer
+    {
+        public string phase { get; set; }
+    }
     public class Selection
     {
         public int? localPlayerCellId { get; set; }
+        public SelectionTimer timer { get; set; }
         public Champion[] myTeam { get; set; }
         public SelectAction[][] actions { get; set; }
         public Champion[] benchChampions { get; set; }

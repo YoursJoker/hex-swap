@@ -13,6 +13,7 @@ namespace HexSwap
         public virtual Task<Selection> Select()
         {
             return Task.FromResult(new Selection {
+                timer=new SelectionTimer {phase="FINALIZATION"},
                 localPlayerCellId=2, myTeam=new[] { 1, 2, Heroes[0], 3, 4 }
                     .Select((id, cell) => new Champion {cellId=cell, championId=id}).ToArray(),
                 benchEnabled=true, benchChampions=Heroes.Skip(1).Select(id => new Champion {championId=id}).ToArray()

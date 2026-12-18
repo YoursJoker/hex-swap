@@ -40,6 +40,7 @@ server.on('request',(req,res)=>{
       break
     case 'GET /lol-champ-select/v1/session':
       return res.end(JSON.stringify({benchEnabled:true,localPlayerCellId:3,
+        timer:{phase:'FINALIZATION'},
         myTeam:[99,22,157,current,45].map((championId,cellId)=>({cellId,championId})),
         actions:[[{actorCellId:3,type:'pick',completed:true,isAllyAction:true}]],
         benchChampions:[{championId:current===103?81:103}]}))

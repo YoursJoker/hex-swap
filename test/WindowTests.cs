@@ -142,25 +142,28 @@ class WindowTests
                 var grid=(UniformGrid)w.FindName("Bench");
                 Check(grid.Children.Count==10 && app.engine.Current==103);
 
-                // Re-enter selection with a teammate still choosing, then finish via HTTP snapshot.
+                // Five allies have picked, but LCU is still in BAN_PICK. Finish via HTTP snapshot.
                 var tip=(TextBlock)w.FindName("Tip");
                 app.engine.HandleEvent(new ClientEvent { Kind=EventKind.Select, Deleted=true });
                 var initial=await new Demo().Select();
-                initial.myTeam[4].championId=0;
+                initial.timer.phase="BAN_PICK";
                 app.engine.HandleEvent(new ClientEvent { Kind=EventKind.Select, Select=initial });
                 Check(tip.Text.Contains("可点击预约"));
                 var hero=(Button)grid.Children[0];
                 hero.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
-                Check(app.engine.Reserved==81 && app.engine.Current==103 && tip.Text.Contains("等待全队完成初选"));
+                Check(app.engine.Reserved==81 && app.engine.Current==103 && tip.Text.Contains("等待初选阶段结束"));
+                initial.timer=null;
+                app.engine.HandleEvent(new ClientEvent { Kind=EventKind.Select, Select=initial });
+                Check(app.engine.WaitingForInitialPicks && app.engine.Reserved==81);
                 Capture(w,"initial-pending");
                 var firstWait = System.Diagnostics.Stopwatch.StartNew();
                 await app.engine.Poll();
-                Check(!tip.Text.Contains("等待全队完成初选") && app.engine.Reserved==81);
+                Check(!tip.Text.Contains("等待初选阶段结束") && app.engine.Reserved==81);
                 Capture(w,"initial-cooling");
                 while (app.engine.Current==103 && firstWait.ElapsedMilliseconds<5500) await Task.Delay(10);
                 await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
                 Check(app.engine.Current==81 && firstWait.ElapsedMilliseconds>=3100);
-                Console.WriteLine("PASS initial team cooldown plus click delay " + firstWait.ElapsedMilliseconds + "ms");
+                Console.WriteLine("PASS initial cooldown from FINALIZATION plus click delay " + firstWait.ElapsedMilliseconds + "ms");
                 Capture(w,"swapped");
 
                 var delayBox=(CheckBox)w.FindName("DelaySwap");

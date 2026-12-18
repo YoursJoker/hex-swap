@@ -170,8 +170,14 @@ namespace HexSwap
             retryAfterMs = 0;
         }
 
-        static bool TeamHasPicked(Selection select)
+        static bool InitialPicksFinished(Selection select)
         {
+            // All five allies can finish while the session is still in BAN_PICK.
+            // A missing phase cannot confirm the start of the shared cooldown.
+            if (select.timer == null ||
+                !String.Equals(select.timer.phase, "FINALIZATION", StringComparison.OrdinalIgnoreCase))
+                return false;
+
             // A partial roster must not start the countdown. Some sessions omit pick actions.
             var team = select.myTeam;
             if (team == null || team.Length != AramTeamSize || team.Any(p => p == null || p.championId <= 0))
@@ -208,8 +214,8 @@ namespace HexSwap
             long now = NowMs();
             if (!initialPicksComplete)
             {
-                // All initial cards share the last pick's deadline, including on late connection.
-                if (nextCurrent > 0 && select.benchEnabled != false && TeamHasPicked(select))
+                // Start once on the first confirmed finalization snapshot, including a late connection.
+                if (nextCurrent > 0 && select.benchEnabled != false && InitialPicksFinished(select))
                 {
                     initialPicksComplete = true;
                     foreach (int id in nextBench) benchReadyAt[id] = now + BenchCooldownMs;
@@ -506,7 +512,7 @@ namespace HexSwap
                 Reserved = id;
                 var waiting = waitForPicks ? new TaskCompletionSource<bool>() : null;
                 waitingReservation = waiting;
-                Log("已预约换为" + Name(id) + (waitForPicks ? "，等待全队完成初选" : "，等待 " + waitMs + "ms"), false);
+                Log("已预约换为" + Name(id) + (waitForPicks ? "，等待初选阶段结束" : "，等待 " + waitMs + "ms"), false);
                 Changed();
                 try
                 {
@@ -515,7 +521,7 @@ namespace HexSwap
                         await waiting.Task;
                         if (stopped || seq != reservationSeq) return false;
                         waitMs = CooldownRemainingMs(id) + extraMs;
-                        Log("全队已完成初选，等待 " + waitMs + "ms", false);
+                        Log("初选阶段已结束，等待 " + waitMs + "ms", false);
                     }
                     await DelayAsync((int)Math.Min(waitMs, Int32.MaxValue), cts.Token);
                 }

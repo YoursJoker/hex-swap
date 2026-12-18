@@ -8,6 +8,7 @@ using System.Net.WebSockets;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Web.Script.Serialization;
 using HexSwap;
 
 class Tests : Demo
@@ -40,8 +41,8 @@ class Tests : Demo
 
     static void Assert(bool ok, string label)
     {
+        Console.WriteLine((ok ? "PASS " : "FAIL ") + label);
         if (!ok) throw new Exception("FAIL: " + label);
-        Console.WriteLine("PASS " + label);
     }
 
     sealed class FakeSocket : WebSocket
@@ -315,6 +316,70 @@ class Tests : Demo
         }
     }
 
+    static async Task TestClickAfterInitialPhaseChange()
+    {
+        var client = new Tests { Heroes = new[] { 103, 81, 222 } };
+        client.Session.phase = "Lobby";
+        var prefs = new Options { DelaySwap = true, DelayMinMs = 160, DelayMaxMs = 160 };
+        var gate = new TaskCompletionSource<bool>();
+        long now = 0;
+        int waitMs = 0;
+        using (var app = new Engine(() => client, prefs))
+        {
+            app.NowMs = () => now;
+            app.DelayAsync = (ms, ct) => { waitMs = ms; return gate.Task; };
+            await app.Poll();
+            client.Session.phase = "ChampSelect";
+            app.HandleEvent(new ClientEvent { Kind = EventKind.Flow, Flow = client.Session });
+
+            var roster = await client.Select();
+            var json = new JavaScriptSerializer();
+            Action<string> update = phase => {
+                var data = new {
+                    roster.localPlayerCellId, roster.myTeam, roster.benchEnabled, roster.benchChampions,
+                    timer = new { phase }
+                };
+                app.HandleEvent(LcuEventStream.ParseWampEvent(json.Serialize(new object[] {
+                    8, "OnJsonApiEvent_lol-champ-select_v1_session",
+                    new { uri = "/lol-champ-select/v1/session", eventType = "Update", data }
+                })));
+            };
+
+            // All five allies already have champions. Only the session phase changes.
+            update("BAN_PICK");
+            Assert(app.WaitingForInitialPicks && app.Current == 103 && app.Bench.Contains(81),
+                "a complete ally roster in BAN_PICK is reservable but cannot begin the shared cooldown");
+            now = 1235;
+            update("FINALIZATION");
+            now += 787;
+            update("FINALIZATION");
+            now = 1235 + 1786;
+            var swap = app.Swap(81);
+            Assert(client.swaps == 0 && app.Reserved == 81 && waitMs == 1214 + 160,
+                "click 1786ms into finalization still waits 1214ms plus offset when allies finished 1235ms earlier");
+            now += waitMs;
+            gate.SetResult(true);
+            Assert(await swap && client.swaps == 1 && app.Current == 81,
+                "delayed initial click swaps once after finalization cooldown");
+
+            // A later selection can stay in BAN_PICK for more than the entire cooldown.
+            app.HandleEvent(new ClientEvent { Kind = EventKind.Select, Deleted = true });
+            client.Heroes = new[] { 103, 81, 222 };
+            waitMs = 0;
+            update("BAN_PICK");
+            now += 6614;
+            var early = app.Swap(81);
+            Assert(app.Reserved == 81 && client.swaps == 1 && waitMs == 0,
+                "a long BAN_PICK never makes an initial hero ready");
+            app.CancelReservation();
+            Assert(!await early, "can cancel while waiting for finalization");
+            update("FINALIZATION");
+            now += 3000;
+            Assert(await app.Swap(222) && client.swaps == 2 && waitMs == 0,
+                "a fresh click exactly 3s after finalization skips the extra delay");
+        }
+    }
+
     async Task TestInitialPicks()
     {
         var prefs = new Options { DelaySwap = true, DelayMinMs = 0, DelayMaxMs = 0 };
@@ -333,6 +398,7 @@ class Tests : Demo
             app.HandleEvent(new ClientEvent { Kind = EventKind.Flow, Flow = Session });
             var roster = new Selection {
                 localPlayerCellId = 0, benchEnabled = true,
+                timer = new SelectionTimer { phase = "FINALIZATION" },
                 myTeam = new[] { 103, 157, 45, 0, 0 }.Select((id, cell) =>
                     new Champion { cellId = cell, championId = id }).ToArray()
             };
@@ -375,7 +441,7 @@ class Tests : Demo
             lastPick.completed = true;
             update(5);
             Assert(app.Bench.All(id => app.CooldownRemainingMs(id) == 3000) &&
-                waits.Single() == 3175 && swaps == 0, "last pick starts shared 3s cooldown plus one configured delay");
+                waits.Single() == 3175 && swaps == 0, "complete finalization snapshot starts shared 3s cooldown plus one configured delay");
             now += 800;
             update(5);
             Assert(app.Bench.All(id => app.CooldownRemainingMs(id) == 2200) && waits.Count == 1,
@@ -766,6 +832,7 @@ class Tests : Demo
         await TestTlsScope();
         await TestWampFragmentationAndParsing();
         await TestWebSocketEventDrivenAndDegradation();
+        await TestClickAfterInitialPhaseChange();
         await TestInitialPicks();
         await TestBenchCooldownReservationAndThrottle();
         await TestAutoAcceptHumanDelayAndRevalidation();
@@ -788,6 +855,7 @@ class Tests : Demo
                     Assert(engine.Error == 0 && engine.Phase == "ReadyCheck", "HTTPS ready check");
                     engine.Poll().GetAwaiter().GetResult();
                     Assert(engine.Bench.Length == 1 && engine.Current == 103, "HTTPS roster");
+                    Assert(!engine.WaitingForInitialPicks, "HTTPS snapshot confirms finalization");
                     Assert(engine.Swap(81).GetAwaiter().GetResult(), "HTTPS swap and verify");
                 }
             }

@@ -15,8 +15,8 @@ using Path = System.IO.Path;
 
 [assembly: AssemblyTitle("海克斯秒换")]
 [assembly: AssemblyProduct("HexSwap")]
-[assembly: AssemblyVersion("1.1.2.0")]
-[assembly: AssemblyFileVersion("1.1.2.0")]
+[assembly: AssemblyVersion("1.1.3.0")]
+[assembly: AssemblyFileVersion("1.1.3.0")]
 
 namespace HexSwap
 {
@@ -212,7 +212,7 @@ namespace HexSwap
         {
             MessageBox.Show(window,
                 "仅在海克斯大乱斗与普通大乱斗中工作。自动接受开关分别控制两种模式，最小化仍有效，关闭窗口即可停止。\n\n" +
-                "开启「延迟换人」后，可在自己选完后提前预约。工具检测到全队完成初选时，首批候补英雄统一开始 3 秒冷却。之后新上架的英雄单独计时。\n\n" +
+                "开启「延迟换人」后，自己选完就能预约。即使我方 5 人已选完，也要等客户端确认初选阶段结束，首批候补英雄才统一开始 3 秒冷却。之后新上架的英雄单独计时。\n\n" +
                 "冷却已结束的英雄，点击立即换人。提前预约时，冷却结束后再等待附加延迟（默认 120~200 毫秒，范围 0~1000 毫秒）。上下限相等时使用固定延迟。再次点击同一英雄可取消预约。关闭开关后立即换人。两次请求至少间隔 1 秒。\n\n" +
                 "先在游戏里选择初始英雄，再点候补席头像。实际换人结果以客户端为准。\n\n" +
                 "英雄名称和头像自动跟随本机游戏客户端更新。读取失败时优先使用缓存，其次使用内置资料。\n\n" +
@@ -301,12 +301,12 @@ namespace HexSwap
             else if (engine.Reserved!=0)
             {
                 tip.Text="已预约换为 " + Name(engine.Reserved) +
-                    (engine.WaitingForInitialPicks ? " · 等待全队完成初选（再次点击取消）" : "（再次点击取消）");
+                    (engine.WaitingForInitialPicks ? " · 等待初选阶段结束（再次点击取消）" : "（再次点击取消）");
                 tip.Foreground=Gold;
             }
             else if (engine.Current>0 && options.DelaySwap && engine.WaitingForInitialPicks)
             {
-                tip.Text="可点击预约 · 全队完成初选后，候补英雄统一冷却 3 秒";
+                tip.Text="可点击预约 · 客户端结束初选后，候补英雄统一冷却 3 秒";
                 tip.Foreground=Dim;
             }
             else if (engine.Current>0)
