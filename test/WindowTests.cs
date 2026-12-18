@@ -122,6 +122,14 @@ class WindowTests
                 Capture(w,"demo");
                 var grid=(UniformGrid)w.FindName("Bench");
                 Check(grid.Children.Count==10 && app.engine.Current==103);
+
+                // Initial bench hero is already ready -> swaps immediately on click
+                var hero=(Button)grid.Children[0];
+                hero.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                Check(app.engine.Current==81);
+                Capture(w,"swapped");
+
                 var delayBox=(CheckBox)w.FindName("DelaySwap");
                 var tip=(TextBlock)w.FindName("Tip");
                 Check(delayBox!=null && delayBox.IsChecked==true);
@@ -130,11 +138,6 @@ class WindowTests
                 Check(delayBox.IsChecked==false && tip.Text.Contains("立即模式"));
                 ((IToggleProvider)new CheckBoxAutomationPeer(delayBox)).Toggle();
                 Check(delayBox.IsChecked==true && tip.Text.Contains("延迟模式"));
-
-                // Initial bench hero is already ready -> swaps immediately on click
-                var hero=(Button)grid.Children[0];
-                hero.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
-                Check(app.engine.Current==81);
 
                 // New hero 55 arrives on bench -> enters 3000ms cooldown -> clicking reserves & highlights in UI
                 long fakeNow=5000;
