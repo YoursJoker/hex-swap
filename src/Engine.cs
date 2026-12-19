@@ -81,6 +81,8 @@ namespace HexSwap
         }
     }
 
+    internal enum ReturnStatus { Idle, Waiting, Sending, Requested, Failed }
+
     // UI operations and continuations run on the dispatcher. Only discovery and I/O leave it.
     internal sealed class Engine : IDisposable
     {
@@ -106,12 +108,22 @@ namespace HexSwap
 
         IClient client;
         public IHeroAssets Assets { get { return client as IHeroAssets; } }
-        bool stopped, accepted, accepting, initialPicksComplete, hasSwapped;
+        bool stopped, accepted, sendingAccept, initialPicksComplete, hasSwapped;
         int revision, attempts, reservationSeq;
         long retryAfterMs, lastSwapAtMs, nextWsAttemptMs = long.MinValue;
         CancellationTokenSource reservationCts, acceptCts, returnCts;
         long gameId;
         long? lastReturnGameId;
+        long returnAtMs;
+        public ReturnStatus ReturnState { get; private set; }
+        public int ReturnSeconds
+        {
+            get { return ReturnState == ReturnStatus.Waiting ? (int)Math.Max(0, (returnAtMs - NowMs() + 999) / 1000) : 0; }
+        }
+        public bool Accepted { get { return accepted; } }
+        public bool Accepting { get { return acceptCts != null; } }
+        public string PlayerResponse { get; private set; }
+        public Action StatusChanged = delegate {};
         TaskCompletionSource<bool> waitingReservation;
         Selection pendingSelect;
 
@@ -167,19 +179,29 @@ namespace HexSwap
             if (!stopped && notify) Changed();
         }
 
-        void CancelAcceptWait()
+        void CancelAcceptWait(bool reset=false)
         {
             var cts = acceptCts;
-            if (cts == null) return;
+            if (cts == null || (sendingAccept && !reset)) return;
+            acceptCts = null;
+            sendingAccept = false;
             try { cts.Cancel(); } catch (Exception) { }
         }
 
         void ResetReadyCheck()
         {
-            CancelAcceptWait();
+            CancelAcceptWait(true);
+            PlayerResponse = null;
             attempts = 0;
             accepted = false;
             retryAfterMs = 0;
+        }
+
+        internal async Task UpdateAutoAccept()
+        {
+            if (!settings.CanAutoAccept(Queue)) CancelAcceptWait();
+            else if (!stopped && client != null && Phase == "ReadyCheck")
+                await AcceptFromEvent(Queue, null);
         }
 
         void SetFlow(Flow flow)
@@ -187,7 +209,12 @@ namespace HexSwap
             int queue = flow == null ? 0 : flow.QueueId();
             string phase = flow == null ? "None" : flow.phase ?? "None";
             long id = flow == null || flow.gameData == null ? 0 : flow.gameData.gameId;
-            if (queue != Queue || phase != Phase || id != gameId) CancelReturn();
+            if (queue != Queue || phase != Phase || id != gameId)
+            {
+                CancelReturn();
+                ReturnState = ReturnStatus.Idle;
+            }
+            if (Phase == "ReadyCheck" && queue != Queue) ResetReadyCheck();
             Queue = queue;
             Phase = phase;
             gameId = id;
@@ -202,9 +229,23 @@ namespace HexSwap
             if (cts != null) cts.Cancel();
         }
 
+        void SetReturnState(ReturnStatus state)
+        {
+            ReturnState = state;
+            if (!stopped) StatusChanged();
+        }
+
         internal async Task UpdateAutoReturn()
         {
-            if (!settings.AutoReturn) { CancelReturn(); return; }
+            if (!settings.AutoReturn)
+            {
+                if (ReturnState == ReturnStatus.Waiting)
+                {
+                    CancelReturn();
+                    SetReturnState(ReturnStatus.Idle);
+                }
+                return;
+            }
             if (stopped || client == null || !Supported || Phase != "EndOfGame" || returnCts != null) return;
             // If either snapshot lacks an ID, wait for a new match before re-arming.
             if (lastReturnGameId.HasValue &&
@@ -214,6 +255,8 @@ namespace HexSwap
             returnCts = cts;
             try
             {
+                returnAtMs = NowMs() + ReturnDelayMs;
+                SetReturnState(ReturnStatus.Waiting);
                 Log("3 秒后自动返回房间", false);
                 await SafeDelay(ReturnDelayMs, cts.Token);
                 if (cts.IsCancellationRequested || !settings.AutoReturn) return;
@@ -225,20 +268,30 @@ namespace HexSwap
                     latest.gameData.gameId != gameId) return;
 
                 lastReturnGameId = gameId;
+                SetReturnState(ReturnStatus.Sending);
                 await client.PlayAgain();
-                if (!cts.IsCancellationRequested) Log("已请求返回房间", false);
+                if (!cts.IsCancellationRequested)
+                {
+                    SetReturnState(ReturnStatus.Requested);
+                    Log("已请求返回房间", false);
+                }
             }
             catch (Exception)
             {
                 if (!cts.IsCancellationRequested)
                 {
                     lastReturnGameId = gameId;
+                    SetReturnState(ReturnStatus.Failed);
                     Log("自动返回房间失败，请在客户端手动返回", true);
                 }
             }
             finally
             {
-                if (returnCts == cts) returnCts = null;
+                if (returnCts == cts)
+                {
+                    returnCts = null;
+                    if (ReturnState == ReturnStatus.Waiting) SetReturnState(ReturnStatus.Idle);
+                }
                 cts.Dispose();
             }
         }
@@ -329,18 +382,19 @@ namespace HexSwap
 
         async Task MaybeAccept(int queue, ReadyCheck initialReady)
         {
-            if (stopped || accepting || !settings.CanAutoAccept(queue) || accepted ||
+            if (stopped || Accepting || !settings.CanAutoAccept(queue) || accepted ||
                 attempts >= 2 || NowMs() < retryAfterMs)
                 return;
 
-            accepting = true;
             var cts = CancellationTokenSource.CreateLinkedTokenSource(stopCts.Token);
             acceptCts = cts;
+            StatusChanged();
             try
             {
                 ReadyCheck ready = initialReady ?? await client.Ready();
-                if (stopped || cts.IsCancellationRequested || ready == null ||
-                    ready.state != "InProgress" || ready.playerResponse != "None")
+                if (stopped || cts.IsCancellationRequested || ready == null) return;
+                PlayerResponse = ready.playerResponse;
+                if (ready.state != "InProgress" || ready.playerResponse != "None")
                     return;
 
                 int waitMs = NextRandom(AcceptDelayMinMs, AcceptDelayMaxMs);
@@ -353,8 +407,9 @@ namespace HexSwap
 
                 // Revalidate ReadyCheck, GameFlow, queue and toggle after the human-like delay.
                 ReadyCheck latestReady = await client.Ready();
-                if (stopped || cts.IsCancellationRequested || latestReady == null ||
-                    latestReady.state != "InProgress" || latestReady.playerResponse != "None")
+                if (stopped || cts.IsCancellationRequested || latestReady == null) return;
+                PlayerResponse = latestReady.playerResponse;
+                if (latestReady.state != "InProgress" || latestReady.playerResponse != "None")
                     return;
 
                 Flow latestFlow = await client.GameFlow();
@@ -363,14 +418,17 @@ namespace HexSwap
                     return;
 
                 attempts++;
+                sendingAccept = true;
                 try
                 {
                     await client.Accept();
+                    if (cts.IsCancellationRequested) return;
                     accepted = true;
                     Log("已自动接受对局", false);
                 }
                 catch (Exception ex)
                 {
+                    if (cts.IsCancellationRequested) return;
                     var failure = ex as ClientError;
                     if (failure != null && failure.Code < 500) attempts = 2;
                     retryAfterMs = NowMs() + AcceptRetryBackoffMs;
@@ -379,9 +437,13 @@ namespace HexSwap
             }
             finally
             {
-                if (acceptCts == cts) acceptCts = null;
+                if (acceptCts == cts)
+                {
+                    acceptCts = null;
+                    sendingAccept = false;
+                }
                 cts.Dispose();
-                accepting = false;
+                if (!stopped) StatusChanged();
             }
         }
 
@@ -467,10 +529,13 @@ namespace HexSwap
 
             if (ev.Kind == EventKind.Ready)
             {
+                if (Phase == "ReadyCheck" && !ev.Deleted && ev.Ready != null)
+                    PlayerResponse = ev.Ready.playerResponse;
                 if (ev.Deleted || ev.Ready == null ||
                     ev.Ready.state != "InProgress" || ev.Ready.playerResponse != "None")
                 {
                     CancelAcceptWait();
+                    if (Phase == "ReadyCheck") StatusChanged();
                     return;
                 }
                 if (Phase == "ReadyCheck")
@@ -541,6 +606,7 @@ namespace HexSwap
                 var failure = ex as ClientError;
                 Error = failure == null ? -6 : failure.Code;
                 CancelReturn();
+                ReturnState = ReturnStatus.Idle;
                 Phase = "";
                 Queue = 0;
                 pendingSelect = null;

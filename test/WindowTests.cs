@@ -7,6 +7,8 @@ using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Automation.Peers;
 using System.Windows.Automation.Provider;
+using System.Windows.Automation;
+using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
@@ -91,18 +93,26 @@ class WindowTests
         Directory.Delete(path);
     }
 
-    static void Capture(Window w, string name)
+    static void Capture(Window w, string name, int scale=1)
     {
         w.UpdateLayout();
         var panel = (FrameworkElement)w.Content;
-        var image = new RenderTargetBitmap((int)panel.ActualWidth,(int)panel.ActualHeight,96,96,PixelFormats.Pbgra32);
+        var image = new RenderTargetBitmap((int)w.ActualWidth*scale,(int)w.ActualHeight*scale,96*scale,96*scale,PixelFormats.Pbgra32);
         image.Render(panel);
         var encoder = new PngBitmapEncoder();
         encoder.Frames.Add(BitmapFrame.Create(image));
         using (var f=File.Create("output/" + name + ".png")) encoder.Save(f);
         Console.WriteLine("Captured " + name);
     }
-    static void Check(bool ok) { if (!ok) throw new Exception("Window check failed"); }
+    static void Check(bool ok, [System.Runtime.CompilerServices.CallerLineNumber] int line=0)
+    {
+        if (!ok) throw new Exception("Window check failed at line "+line);
+    }
+    static void MoveFocus(TextBox from, IInputElement to)
+    {
+        from.RaiseEvent(new KeyboardFocusChangedEventArgs(Keyboard.PrimaryDevice,0,from,to)
+            { RoutedEvent=Keyboard.LostKeyboardFocusEvent });
+    }
     static void CheckHit(Window window, FrameworkElement control)
     {
         window.UpdateLayout();
@@ -122,11 +132,121 @@ class WindowTests
             }
         });
     }
+    static async Task TestCompactWindow(App app, UniformGrid grid)
+    {
+        var w=app.window;
+        var history=(ScrollViewer)w.FindName("History");
+        history.ScrollToBottom();
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        double previous=history.VerticalOffset;
+        Check(previous>0);
+        app.engine.Log("新消息",false);
+        app.engine.Log("第二条新消息",false);
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        Check(history.VerticalOffset==previous+52);
+        history.ScrollToTop();
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        app.engine.Log("已回到最新记录",false);
+        Check(history.VerticalOffset==0);
+        Console.WriteLine("PASS history stays anchored while reviewing older entries");
+        UpdateBench(app,888,222,99,157,22,64,51,202,412,55);
+        app.FitWorkArea(new Size(390,378));
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        var input=(TextBox)w.FindName("DelayMax");
+        Check(w.ActualWidth==390 && w.ActualHeight==378 && input.ActualHeight==24);
+        Check(((FrameworkElement)w.Content).LayoutTransform.Value.IsIdentity);
+        CheckHit(w,input);
+        CheckHit(w,(Button)grid.Children[4]);
+        Check(AutomationProperties.GetName((Button)grid.Children[0]).Contains("戈拉斯克"));
+        Capture(w,"compact");
+        Capture(w,"compact-2x",2);
+        var scroll=(ScrollViewer)w.FindName("BenchScroll");
+        var bar=(ScrollBar)scroll.Template.FindName("PART_VerticalScrollBar",scroll);
+        Check(bar.IsVisible && bar.Track!=null && bar.Track.Thumb.ActualHeight>0);
+        ScrollBar.PageDownCommand.Execute(null,bar);
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        CheckHit(w,(Button)grid.Children[9]);
+        app.FitWorkArea(new Size(350,396));
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        Check(w.ActualWidth<=350 && w.ActualHeight<=396);
+        CheckHit(w,input);
+        Capture(w,"narrow");
+        app.FitWorkArea(new Size(1024,768));
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        Check(w.ActualWidth==466 && w.ActualHeight==528 && scroll.ScrollableHeight==0);
+        Console.WriteLine("PASS compact mode keeps full-size inputs and both bench rows accessible");
+    }
+
+    sealed class Preview : Demo
+    {
+        public bool RejectReturn;
+        public override Task PlayAgain()
+        {
+            if (RejectReturn) throw new ClientError(409);
+            return base.PlayAgain();
+        }
+    }
+
+    static async Task TestMatchStatus(App app, Preview demo)
+    {
+        var w=app.window;
+        var engine=app.engine;
+        var reason=(TextBlock)w.FindName("Reason");
+        var accept=(CheckBox)w.FindName("AutoAccept");
+        var autoReturn=(CheckBox)w.FindName("AutoReturn");
+        Action<string> flow = phase => {
+            demo.Session.phase=phase;
+            engine.HandleEvent(new ClientEvent { Kind=EventKind.Flow, Flow=demo.Session });
+        };
+        accept.IsChecked=false;
+        flow("ReadyCheck");
+        Check(reason.Text.Contains("请在客户端"));
+        var acceptGate=new TaskCompletionSource<bool>();
+        engine.DelayAsync=(ms,ct)=>acceptGate.Task;
+        accept.IsChecked=true;
+        Check(engine.Accepting && reason.Text.Contains("正在自动确认"));
+        Capture(w,"accepting");
+        acceptGate.SetResult(true);
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        Check(engine.Accepted && reason.Text.Contains("已自动接受"));
+        Console.WriteLine("PASS enabling during ReadyCheck starts acceptance without another event");
+        flow("InProgress");
+        autoReturn.IsChecked=true;
+        flow("PreEndOfGame");
+        Check(reason.Text=="等待战绩结算");
+        long now=100;
+        engine.NowMs=()=>now;
+        var returnGate=new TaskCompletionSource<bool>();
+        engine.DelayAsync=(ms,ct)=>returnGate.Task;
+        flow("EndOfGame");
+        Check(reason.Text.Contains("3 秒"));
+        now+=1000;
+        app.UpdateTimers(true);
+        Check(reason.Text.Contains("2 秒"));
+        Capture(w,"returning");
+        autoReturn.IsChecked=false;
+        returnGate.SetResult(true);
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        Check(reason.Text=="战绩结算" && demo.Session.phase=="EndOfGame");
+        engine.DelayAsync=(ms,ct)=>Task.FromResult(0);
+        autoReturn.IsChecked=true;
+        Check(reason.Text=="已请求返回房间" && demo.Session.phase=="Lobby");
+        await engine.Poll();
+        Check(engine.ReturnState==ReturnStatus.Idle && ((TextBlock)w.FindName("Current")).Text=="游戏大厅");
+        Check(reason.Text=="已在房间");
+        demo.RejectReturn=true;
+        flow("InProgress");
+        flow("EndOfGame");
+        Check(reason.Text=="自动返回房间失败" && ((TextBlock)w.FindName("Hint")).Text.Contains("手动返回"));
+        Capture(w,"return-failed");
+        Console.WriteLine("PASS countdown, cancellation, return request, lobby and recovery states");
+    }
     [STAThread]
     static int Main()
     {
         var application=new Application();
-        var app=new App(true);
+        var demo=new Preview();
+        var app=new App(true,demo);
         var w=app.window;
         w.ShowActivated=false;
         w.ShowInTaskbar=false;
@@ -185,7 +305,7 @@ class WindowTests
                 Check(delayBox.IsChecked==false && !delayRange.IsEnabled && !delayMin.IsEnabled && !delayMax.IsEnabled &&
                     tip.Text.Contains("立即模式"));
                 ((IToggleProvider)new CheckBoxAutomationPeer(delayBox)).Toggle();
-                Check(delayBox.IsChecked==true && delayRange.IsEnabled && tip.Text.Contains("延迟模式"));
+                Check(delayBox.IsChecked==true && delayRange.IsEnabled && tip.Text.Contains("点击预约"));
 
                 // Editing DelayMin/DelayMax normalizes, updates Tip, and persists to settings.json
                 var tempSettings=Path.Combine(Path.GetFullPath("output"),"settings-"+Guid.NewGuid().ToString("N")+".json");
@@ -211,8 +331,15 @@ class WindowTests
                     Console.WriteLine("PASS independent auto-accept and auto-return switches and persistence");
 
                     delayMin.Text="350";
+                    MoveFocus(delayMin,delayMax);
+                    Check(delayMin.Text=="350" && delayMax.Text=="200");
+                    delayMax.Text="500";
+                    MoveFocus(delayMax,delayBox);
+                    Check(Options.Read(tempSettings).DelayMinMs==350 && Options.Read(tempSettings).DelayMaxMs==500);
+                    Capture(w,"range-saved");
+                    Console.WriteLine("PASS editing minimum then maximum saves 350-500 together");
                     delayMax.Text="150";
-                    delayMax.RaiseEvent(new RoutedEventArgs(UIElement.LostFocusEvent));
+                    MoveFocus(delayMax,delayBox);
                     Check(delayMin.Text=="150" && delayMax.Text=="350" &&
                         app.options.DelayMinMs==150 && app.options.DelayMaxMs==350 &&
                         tip.Text.Contains("+150~350ms"));
@@ -221,7 +348,7 @@ class WindowTests
 
                     delayMin.Text="180";
                     delayMax.Text="180";
-                    delayMax.RaiseEvent(new RoutedEventArgs(UIElement.LostFocusEvent));
+                    MoveFocus(delayMax,delayBox);
                     Check(tip.Text.Contains("+180ms") && Options.Read(tempSettings).DelayMinMs==180);
                 }
                 finally
@@ -243,6 +370,10 @@ class WindowTests
                 Check(app.engine.CooldownRemainingMs(55)==3000);
                 var newHeroBtn=(Button)grid.Children[9];
                 CheckHit(w, newHeroBtn);
+                Check(AutomationProperties.GetName(newHeroBtn).Contains("预约换为") &&
+                    AutomationProperties.GetName(newHeroBtn).Contains("3 秒"));
+                Check(AutomationProperties.GetName((Button)grid.Children[0]).Contains("立即换为"));
+                Capture(w,"mixed-cooldown");
                 // A different slot can change between mouse-down and mouse-up.
                 UpdateBench(app,103,222,99,157,22,64,51,202,412,55);
                 CheckHit(w, newHeroBtn);
@@ -256,7 +387,12 @@ class WindowTests
                 // Clicking reserved hero again cancels reservation
                 newHeroBtn.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
                 await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
-                Check(app.engine.Reserved==0 && tip.Text.Contains("延迟模式"));
+                Check(app.engine.Reserved==0 && tip.Text.Contains("点击预约"));
+                fakeNow+=1000;
+                app.UpdateTimers(true);
+                Check(AutomationProperties.GetName(newHeroBtn).Contains("2 秒"));
+                fakeNow-=1000;
+                app.UpdateTimers(true);
 
                 // Use the actual WPF dispatcher and delay timer through to confirmation.
                 // 412 is also available in the demo client's backing roster.
@@ -281,18 +417,25 @@ class WindowTests
                 Check(app.engine.Current==81 && app.engine.Reserved==0 && app.engine.Pending==0);
                 Console.WriteLine("PASS WPF ready hero click bypasses configured reservation delay");
 
-                var pin=(Button)w.FindName("Pin");
-                pin.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
-                Check(w.Topmost);
+                var pin=(ToggleButton)w.FindName("Pin");
+                var pinToggle=(IToggleProvider)new ToggleButtonAutomationPeer(pin);
+                pinToggle.Toggle();
+                Check(w.Topmost && pinToggle.ToggleState==ToggleState.On);
+                Check(((RotateTransform)w.FindName("PinAngle")).Angle==0);
                 Capture(w,"after");
+                pinToggle.Toggle();
+                Check(!w.Topmost && pinToggle.ToggleState==ToggleState.Off);
+                Console.WriteLine("PASS pin exposes TogglePattern and changes angle");
+                await TestCompactWindow(app,grid);
                 await TestUpdates(app,grid);
+                await TestMatchStatus(app,demo);
                 app.engine.Error=-3;
                 app.engine.Bench=new int[0];
                 app.engine.Current=0;
                 app.engine.Changed();
                 ((TextBlock)w.FindName("Connection")).Text="未连接";
                 Capture(w,"offline");
-                Check(grid.Children.Count==0);
+                Check(grid.Children.Count==0 && ((TextBlock)w.FindName("Current")).Text=="等待连接");
                 Console.WriteLine("PASS WPF window, DelaySwap switch, reservation UI, bench, swap, switches, pin, disconnected state");
                 result=0;
             }

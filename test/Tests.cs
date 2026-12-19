@@ -738,6 +738,45 @@ class Tests : Demo
         }
     }
 
+    static async Task TestLiveAcceptToggle()
+    {
+        var client=new Tests();
+        client.Session.phase="ReadyCheck";
+        var prefs=new Options { AutoAccept=false };
+        using (var app=new Engine(()=>client,prefs))
+        {
+            await app.Poll();
+            var first=new TaskCompletionSource<bool>();
+            app.DelayAsync=(ms,ct)=>first.Task;
+            prefs.AutoAccept=true;
+            var canceled=app.UpdateAutoAccept();
+            prefs.AutoAccept=false;
+            await app.UpdateAutoAccept();
+            Assert(!app.Accepting && client.accepts==0, "disabling cancels an active ready check");
+            var second=new TaskCompletionSource<bool>();
+            app.DelayAsync=(ms,ct)=>second.Task;
+            prefs.AutoAccept=true;
+            var active=app.UpdateAutoAccept();
+            first.SetResult(true);
+            await canceled;
+            Assert(app.Accepting && client.accepts==0, "stale wait cannot cancel a newly enabled check");
+            second.SetResult(true);
+            await active;
+            await app.UpdateAutoAccept();
+            Assert(app.Accepted && client.accepts==1, "re-enabling accepts once without another flow event");
+            client.Session.phase="Lobby";
+            await app.Poll();
+            prefs.AutoAccept=false;
+            client.Session.phase="ReadyCheck";
+            await app.Poll();
+            client.Check.playerResponse="Declined";
+            prefs.AutoAccept=true;
+            await app.UpdateAutoAccept();
+            Assert(app.PlayerResponse=="Declined" && client.accepts==1 && !app.Accepted,
+                "enabling after a manual decline preserves the response");
+        }
+    }
+
     static async Task TestAutoReturn()
     {
         var client = new Tests();
@@ -810,7 +849,7 @@ class Tests : Demo
             client.failReturn = true;
             await app.Poll();
             await app.Poll();
-            Assert(client.returns == 3 && errors == 1 && app.Error == 0,
+            Assert(client.returns == 3 && errors == 1 && app.Error == 0 && app.ReturnState == ReturnStatus.Failed,
                 "new match re-arms return and a rejected request logs once without disconnecting");
 
             flow.phase = "InProgress";
@@ -950,6 +989,7 @@ class Tests : Demo
         await TestInitialPicks();
         await TestBenchCooldownReservationAndThrottle();
         await TestAutoAcceptHumanDelayAndRevalidation();
+        await TestLiveAcceptToggle();
         await TestAutoReturn();
     }
 

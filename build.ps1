@@ -25,7 +25,7 @@ try {
     }
 } finally { $writer.Close() }
 $wpf = @('PresentationCore','PresentationFramework','WindowsBase') | ForEach-Object { "/r:$fx\WPF\$_.dll" }
-$wpf += @('src\HeroCatalog.cs','/win32icon:output\HexSwap.ico')
+$wpf += @('/r:System.Windows.Forms.dll','/r:System.Drawing.dll','src\HeroCatalog.cs','/win32icon:output\HexSwap.ico')
 & $csc /target:winexe /out:dist\HexSwap.exe @common @wpf /r:System.Xaml.dll /resource:output\Heroes.resources,Heroes.resources /resource:src\Main.xaml,Main.xaml src\App.cs
 if ($LASTEXITCODE) { throw 'App compilation failed' }
 Get-Item dist\HexSwap.exe | Format-Table FullName,Length

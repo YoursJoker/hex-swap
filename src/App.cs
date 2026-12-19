@@ -6,6 +6,7 @@ using System.Reflection;
 using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Markup;
 using System.Windows.Media;
@@ -15,15 +16,18 @@ using Path = System.IO.Path;
 
 [assembly: AssemblyTitle("海克斯秒换")]
 [assembly: AssemblyProduct("HexSwap")]
-[assembly: AssemblyVersion("1.2.0.0")]
-[assembly: AssemblyFileVersion("1.2.0.0")]
+[assembly: AssemblyVersion("1.2.1.0")]
+[assembly: AssemblyFileVersion("1.2.1.0")]
 
 namespace HexSwap
 {
     internal sealed class App
     {
         internal readonly HeroCatalog heroes;
-        readonly Dictionary<int,Action> refreshButtons = new Dictionary<int,Action>();
+        // True while a badge still needs another tick.
+        delegate bool RefreshButton(bool timerOnly);
+        readonly Dictionary<int,RefreshButton> refreshButtons = new Dictionary<int,RefreshButton>();
+        readonly DispatcherTimer countdown = new DispatcherTimer { Interval=TimeSpan.FromMilliseconds(100) };
         readonly string file = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "HexSwap", "settings.json");
         internal string SettingsFile { get; set; }
@@ -32,7 +36,8 @@ namespace HexSwap
         internal readonly Options options;
         readonly bool demo;
         string lastStatus = "";
-        int previousHero = -1, previousReserved = -1;
+        int previousHero = -1;
+        double pendingHistoryShift;
         Brush Mint { get { return (Brush)window.Resources["Mint"]; } }
         Brush Dim { get { return (Brush)window.Resources["Dim"]; } }
         Brush Gold { get { return (Brush)window.Resources["Gold"]; } }
@@ -56,14 +61,14 @@ namespace HexSwap
             }
         }
 
-        internal App(bool demo)
+        internal App(bool demo, Demo preview=null)
         {
             this.demo = demo;
             using (var input = Assembly.GetExecutingAssembly().GetManifestResourceStream("Main.xaml"))
                 window = (Window)XamlReader.Load(input);
             options = demo ? new Options() : Options.Read(file);
             heroes = new HeroCatalog(demo ? null : Path.Combine(Path.GetDirectoryName(file),"heroes"));
-            engine = new Engine(demo ? (Func<IClient>)(() => new Demo()) : LeagueClient.Connect,options);
+            engine = new Engine(demo ? (Func<IClient>)(() => preview ?? new Demo()) : LeagueClient.Connect,options);
             heroes.Updated = id => {
                 if (id == 0 || id == engine.Current)
                 {
@@ -71,8 +76,8 @@ namespace HexSwap
                     Render();
                 }
                 if (id == 0)
-                    foreach (var update in refreshButtons.Values) update();
-                else if (refreshButtons.ContainsKey(id)) refreshButtons[id]();
+                    foreach (var update in refreshButtons.Values) update(false);
+                else if (refreshButtons.ContainsKey(id)) refreshButtons[id](false);
             };
             engine.Changed = async delegate {
                 Render();
@@ -81,32 +86,40 @@ namespace HexSwap
             };
             engine.Log = Log;
             engine.Name = Name;
-            window.Closed += delegate { heroes.Updated = delegate {}; engine.Dispose(); };
-            window.SourceInitialized += delegate {
-                var work = SystemParameters.WorkArea;
-                if (work.Height < window.Height || work.Width < window.Width)
-                {
-                    double scale = Math.Min(work.Width/window.Width,work.Height/window.Height);
-                    ((FrameworkElement)window.Content).LayoutTransform = new ScaleTransform(scale,scale);
-                    window.Height *= scale;
-                    window.Width *= scale;
-                }
+            engine.StatusChanged = Render;
+            countdown.Tick += delegate { UpdateTimers(true); };
+            window.Closing += delegate { CommitDelayRange(); };
+            window.Closed += delegate {
+                countdown.Stop();
+                heroes.Updated = delegate {};
+                engine.Dispose();
             };
+            window.SourceInitialized += delegate { FitCurrentMonitor(); };
+            window.DpiChanged += delegate { window.Dispatcher.BeginInvoke(new Action(FitCurrentMonitor)); };
             Find<Grid>("TitleBar").MouseLeftButtonDown += delegate(object s,MouseButtonEventArgs e) {
-                if (e.ButtonState == MouseButtonState.Pressed) window.DragMove();
+                if (e.ButtonState == MouseButtonState.Pressed)
+                {
+                    window.DragMove();
+                    FitCurrentMonitor();
+                }
             };
             ButtonOf("Exit").Click += delegate { window.Close(); };
             ButtonOf("Minimize").Click += delegate { window.WindowState=WindowState.Minimized; };
-            ButtonOf("Pin").Click += delegate { options.Pinned=!options.Pinned; UpdatePin(); Save(); };
+            var pin = Find<ToggleButton>("Pin");
+            pin.IsChecked = options.Pinned;
+            RoutedEventHandler onPin = delegate { options.Pinned=pin.IsChecked==true; UpdatePin(); Save(); };
+            pin.Checked += onPin;
+            pin.Unchecked += onPin;
             ButtonOf("Help").Click += delegate { Help(); };
             UpdatePin();
             var autoAccept = Find<CheckBox>("AutoAccept");
             autoAccept.IsChecked = options.AutoAccept;
-            RoutedEventHandler onAcceptToggle = delegate {
+            RoutedEventHandler onAcceptToggle = async delegate {
                 options.AutoAccept = autoAccept.IsChecked == true;
                 Log(options.AutoAccept ? "已开启自动接受对局" : "已关闭自动接受对局",false);
                 Save();
                 Render();
+                await engine.UpdateAutoAccept();
             };
             autoAccept.Checked += onAcceptToggle;
             autoAccept.Unchecked += onAcceptToggle;
@@ -116,6 +129,7 @@ namespace HexSwap
                 options.AutoReturn = autoReturn.IsChecked == true;
                 Log(options.AutoReturn ? "已开启自动返回房间" : "已关闭自动返回房间",false);
                 Save();
+                Render();
                 await engine.UpdateAutoReturn();
             };
             autoReturn.Checked += onReturnToggle;
@@ -149,11 +163,51 @@ namespace HexSwap
                     var pasted = (e.DataObject.GetData(typeof(string)) as string ?? "").Trim();
                     if (pasted.Length == 0 || pasted.Any(ch => !Char.IsDigit(ch))) e.CancelCommand();
                 });
-                box.LostFocus += delegate { CommitDelayRange(); };
             }
+            var range = Find<StackPanel>("DelayRange");
+            range.LostKeyboardFocus += delegate(object sender, KeyboardFocusChangedEventArgs e) {
+                var next = e.NewFocus as DependencyObject;
+                if (next == null || !range.IsAncestorOf(next)) CommitDelayRange();
+            };
             UpdateDelayControls();
             Log(demo ? "演示模式，不会操作客户端" : "第三方自动化可能带来账号风险，详见使用说明",false);
             Render();
+        }
+
+        void FitCurrentMonitor()
+        {
+            var source=PresentationSource.FromVisual(window);
+            if (source==null || source.CompositionTarget==null) return;
+            var handle=new System.Windows.Interop.WindowInteropHelper(window).Handle;
+            var area=System.Windows.Forms.Screen.FromHandle(handle).WorkingArea;
+            var size=source.CompositionTarget.TransformFromDevice.Transform(new Vector(area.Width,area.Height));
+            if (size.X>0 && size.Y>0) FitWorkArea(new Size(size.X,size.Y));
+        }
+
+        internal void FitWorkArea(Size work)
+        {
+            // Give the bench a scrollable viewport before shrinking text or targets.
+            double scale = Math.Min(1, Math.Min(work.Width / 390, work.Height / 378));
+            double width = Math.Min(466, work.Width / scale);
+            double height = Math.Min(528, work.Height / scale);
+            bool compact = height < 470;
+            var rows = Find<Grid>("Layout").RowDefinitions;
+            rows[0].Height = new GridLength(compact ? 40 : 46);
+            rows[1].Height = new GridLength(compact ? 90 : 118);
+            rows[3].Height = new GridLength(compact ? 93 : 103);
+            Find<Grid>("HistoryArea").RowDefinitions[0].Height = new GridLength(compact ? 32 : 38);
+            Find<Grid>("EmptyMark").Visibility = height < 480 ? Visibility.Collapsed : Visibility.Visible;
+            Find<StackPanel>("Empty").Margin = new Thickness(0,0,0,compact ? 0 : 22);
+            var summary = Find<Grid>("Summary");
+            double summaryInset = width < 430 ? 12 : 21;
+            summary.Margin = new Thickness(summaryInset,0,summaryInset,0);
+            summary.ColumnDefinitions[0].Width = new GridLength(width < 430 ? 70 : 78);
+            summary.ColumnDefinitions[2].Width = new GridLength(width < 430 ? 150 : 170);
+            double inset = width < 430 ? 8 : 18;
+            Find<Grid>("BenchArea").Margin = new Thickness(inset,0,inset,0);
+            ((FrameworkElement)window.Content).LayoutTransform = scale < 1 ? new ScaleTransform(scale,scale) : Transform.Identity;
+            window.Width = width * scale;
+            window.Height = height * scale;
         }
 
         void Save()
@@ -197,21 +251,33 @@ namespace HexSwap
         void UpdatePin()
         {
             window.Topmost = options.Pinned;
-            ButtonOf("Pin").Foreground = options.Pinned ? Mint : Dim;
-            ButtonOf("Pin").ToolTip = options.Pinned ? "取消置顶" : "窗口置顶";
+            var pin = Find<ToggleButton>("Pin");
+            pin.Foreground = options.Pinned ? Mint : Dim;
+            pin.ToolTip = options.Pinned ? "取消置顶" : "窗口置顶";
+            Find<RotateTransform>("PinAngle").Angle = options.Pinned ? 0 : 35;
         }
 
         void Log(string text,bool error)
         {
             var logs = Find<StackPanel>("Logs");
-            var row = new StackPanel {Orientation=Orientation.Horizontal, Height=26};
-            row.Children.Add(new TextBlock {Text=DateTime.Now.ToString("HH:mm:ss"),Width=68,
+            var row = new Grid { Height=26 };
+            row.Children.Add(new TextBlock {Text=DateTime.Now.ToString("HH:mm:ss"),HorizontalAlignment=HorizontalAlignment.Left,
                 VerticalAlignment=VerticalAlignment.Center,Foreground=Dim,FontSize=12});
             row.Children.Add(new TextBlock {Text=text,VerticalAlignment=VerticalAlignment.Center,
+                Margin=new Thickness(68,0,0,0),TextTrimming=TextTrimming.CharacterEllipsis,ToolTip=text,
                 Foreground=error ? Gold : Mint, FontSize=12});
             logs.Children.Insert(0,row);
             if (logs.Children.Count>30) logs.Children.RemoveAt(30);
-            Find<ScrollViewer>("History").ScrollToTop();
+            var history=Find<ScrollViewer>("History");
+            // Several messages can arrive before WPF applies the next scroll offset.
+            if (history.VerticalOffset <= 0) return;
+            pendingHistoryShift += row.Height;
+            if (pendingHistoryShift > row.Height) return;
+            history.Dispatcher.BeginInvoke(DispatcherPriority.Loaded,new Action(delegate {
+                if (history.VerticalOffset > 0)
+                    history.ScrollToVerticalOffset(history.VerticalOffset + pendingHistoryShift);
+                pendingHistoryShift=0;
+            }));
         }
 
         void Help()
@@ -220,7 +286,7 @@ namespace HexSwap
                 "仅支持海克斯大乱斗与普通大乱斗。两种模式共用「自动接受对局」开关。最小化仍有效，关闭窗口即可停止。\n\n" +
                 "「自动返回房间」默认关闭。开启后，两种大乱斗进入战绩结算页 3 秒后会自动返回房间，不会自动开始匹配。等待期间关闭开关即可取消。\n\n" +
                 "开启「延迟换人」后，自己选完就能预约。即使我方 5 人已选完，也要等客户端确认初选阶段结束，首批候补英雄才统一开始 3 秒冷却。之后新上架的英雄单独计时。\n\n" +
-                "冷却已结束的英雄，点击立即换人。提前预约时，冷却结束后再等待附加延迟（默认 120~200 毫秒，范围 0~1000 毫秒）。上下限相等时使用固定延迟。再次点击同一英雄可取消预约。关闭开关后立即换人。两次请求至少间隔 1 秒。\n\n" +
+                "头像右下角显示剩余冷却秒数。冷却结束后点击立即换人。提前预约会在冷却后增加附加延迟（默认 120~200 毫秒，范围 0~1000 毫秒）。按回车或离开两个输入框保存。上下限相等时使用固定延迟。再次点击同一英雄可取消预约。关闭「延迟换人」后点击立即换人。两次请求至少间隔 1 秒。\n\n" +
                 "先在游戏里选择初始英雄，再点候补席头像。实际换人结果以客户端为准。\n\n" +
                 "英雄名称和头像自动跟随本机游戏客户端更新。读取失败时优先使用缓存，其次使用内置资料。\n\n" +
                 "若提示权限不足，请用相同权限运行客户端和工具。客户端更新可能导致连接失败。第三方自动化可能违反游戏规则，带来账号处罚风险。\n\n" +
@@ -235,11 +301,28 @@ namespace HexSwap
             Label("Hint").Text=hint;
         }
 
+        void DescribeReturn()
+        {
+            switch (engine.ReturnState)
+            {
+                case ReturnStatus.Waiting:
+                    int seconds = engine.ReturnSeconds;
+                    Empty(seconds>0 ? seconds+" 秒后自动返回房间" : "正在确认结算状态…",
+                        "关闭「自动返回房间」可取消本次返回");
+                    break;
+                case ReturnStatus.Sending: Empty("正在请求返回房间…","请稍候"); break;
+                case ReturnStatus.Requested: Empty("已请求返回房间","请在客户端确认返回结果"); break;
+                case ReturnStatus.Failed: Empty("自动返回房间失败","请在客户端手动返回房间"); break;
+                default: Empty("战绩结算","可在客户端查看战绩或手动返回房间"); break;
+            }
+        }
+
         void Describe()
         {
             string phase = "等待选人";
             if (engine.Error != 0)
             {
+                phase=engine.Error==-5 ? "正在连接" : "等待连接";
                 Label("Phase").Text="等待客户端";
                 switch(engine.Error)
                 {
@@ -270,12 +353,29 @@ namespace HexSwap
                     if (engine.Current==0) phase="等待初选";
                 }
                 else if (engine.Phase=="ReadyCheck")
-                    Empty(phase,options.CanAutoAccept(engine.Queue) ? "请留意客户端的确认结果" : "请在游戏中手动确认对局");
+                {
+                    if (engine.Accepted) Empty("已自动接受对局","等待其他玩家确认");
+                    else if (engine.PlayerResponse=="Accepted") Empty("已接受对局","等待其他玩家确认");
+                    else if (engine.PlayerResponse=="Declined") Empty("已拒绝对局","请在客户端查看匹配状态");
+                    else if (engine.Accepting && options.CanAutoAccept(engine.Queue))
+                        Empty("正在自动确认…","请留意客户端的确认结果");
+                    else Empty("请在客户端确认对局","若已确认，请等待其他玩家");
+                }
+                else if (engine.Phase=="EndOfGame") DescribeReturn();
+                else if (engine.Phase=="PreEndOfGame" || engine.Phase=="WaitingForStats")
+                    Empty("等待战绩结算",engine.Supported && options.AutoReturn
+                        ? "进入战绩结算页 3 秒后自动返回房间" : "请在客户端查看结算结果");
+                else if (engine.Phase=="InProgress" || engine.Phase=="GameStart" || engine.Phase=="Reconnect")
+                    Empty("候补席已关闭",engine.Supported && options.AutoReturn
+                        ? "赛后进入战绩结算页将自动返回房间" : "下一局选人时会自动显示候补英雄");
                 else if (!engine.Supported && (engine.Phase=="ChampSelect" || engine.Phase=="Matchmaking"))
                     Empty("当前队列未启用","仅支持海克斯大乱斗和普通大乱斗");
+                else if (engine.Phase=="Lobby" && engine.Supported)
+                    Empty("已在房间","可在客户端开始匹配");
                 else Empty("等待大乱斗选人","进入选人阶段后，候补英雄会自动显示");
             }
             Label("Current").Text = engine.Current>0 ? Name(engine.Current) : phase;
+            Label("Current").ToolTip = Label("Current").Text;
             Label("Current").FontSize = Label("Current").Text.Length>6 ? 16 : 20;
         }
 
@@ -298,7 +398,7 @@ namespace HexSwap
                 Find<Ellipse>("Ring").Stroke=picture==null ? Dim : Gold;
                 Find<System.Windows.Shapes.Path>("Placeholder").Visibility=picture==null ? Visibility.Visible : Visibility.Hidden;
             }
-            var grid = Find<System.Windows.Controls.Primitives.UniformGrid>("Bench");
+            var grid = Find<UniformGrid>("Bench");
             int count=engine.Bench.Length;
             Label("Count").Text=count.ToString();
             Find<StackPanel>("Empty").Visibility=count>0 ? Visibility.Collapsed : Visibility.Visible;
@@ -321,11 +421,12 @@ namespace HexSwap
                 string range=options.DelayMinMs==options.DelayMaxMs
                     ? options.DelayMinMs.ToString() : options.DelayMinMs + "~" + options.DelayMaxMs;
                 tip.Text=options.DelaySwap
-                    ? "延迟模式 · 已就绪立即换，提前预约等冷却结束 +" + range + "ms"
+                    ? "已就绪立即换 · 倒计时中点击预约，冷却后 +" + range + "ms"
                     : "点击头像立即换英雄（立即模式）";
                 tip.Foreground=Dim;
             }
             else { tip.Text="请先在游戏中选择初始英雄"; tip.Foreground=Gold; }
+            tip.ToolTip=tip.Text.Length>0 ? tip.Text : null;
             grid.IsEnabled=engine.Pending==0 && engine.Current>0;
             grid.Opacity=grid.IsEnabled ? 1 : .62;
             // WPF sends Click on release. Detaching a pressed button on an unrelated
@@ -342,6 +443,13 @@ namespace HexSwap
                 int id=engine.Bench[slot];
                 if (refreshButtons.ContainsKey(id)) continue;
                 var portrait = new Border {Width=62, Height=62, CornerRadius=new CornerRadius(7)};
+                var seconds = new TextBlock {FontSize=12,FontWeight=FontWeights.Bold,
+                    Foreground=Brushes.White,HorizontalAlignment=HorizontalAlignment.Center};
+                var badge = new Border {Child=seconds,Background=(Brush)window.Resources["Field"],
+                    CornerRadius=new CornerRadius(4),Padding=new Thickness(4,1,4,1),Margin=new Thickness(3),
+                    HorizontalAlignment=HorizontalAlignment.Right,VerticalAlignment=VerticalAlignment.Bottom,
+                    IsHitTestVisible=false};
+                portrait.Child=badge;
                 var stack=new StackPanel();
                 stack.Children.Add(portrait);
                 var label = new TextBlock { FontSize=12, HorizontalAlignment=HorizontalAlignment.Center,
@@ -350,30 +458,42 @@ namespace HexSwap
                 var button = new Button {Tag=id, Content=stack, Height=93, Margin=new Thickness(1,0,1,4),
                     Foreground=Brushes.White};
                 // Preserve focus and any click in progress while the image loads.
-                refreshButtons[id] = delegate {
+                int lastSeconds = -1;
+                refreshButtons[id] = timerOnly => {
+                    int remaining = options.DelaySwap ? (int)((engine.CooldownRemainingMs(id)+999)/1000) : 0;
+                    if (timerOnly && remaining==lastSeconds) return remaining>0;
+                    lastSeconds=remaining;
+                    badge.Visibility=remaining>0 ? Visibility.Visible : Visibility.Collapsed;
+                    seconds.Text=remaining>0 ? remaining+"秒" : "";
                     bool reserved = engine.Reserved == id;
                     var pic=heroes.ImageOf(id);
-                    portrait.Background=pic==null ? (Brush)Brushes.DarkSlateGray : new ImageBrush(pic);
+                    var prior=portrait.Background as ImageBrush;
+                    if (pic==null) portrait.Background=Brushes.DarkSlateGray;
+                    else if (prior==null || prior.ImageSource!=pic) portrait.Background=new ImageBrush(pic);
                     portrait.BorderBrush=reserved ? Gold : Brushes.Transparent;
                     portrait.BorderThickness=reserved ? new Thickness(2) : new Thickness(0);
                     label.Text=Name(id);
                     label.Foreground=reserved ? Gold : Brushes.White;
-                    button.ToolTip=reserved
-                        ? "已预约 " + label.Text + "（点击取消预约）"
-                        : "换为 " + label.Text + "  " + heroes.Title(id);
-                    System.Windows.Automation.AutomationProperties.SetName(button,
-                        (reserved ? "取消预约" : "换为") + label.Text);
+                    bool canReserve=options.DelaySwap && (engine.WaitingForInitialPicks || remaining>0);
+                    string action=reserved ? "取消预约" : canReserve ? "预约换为" : "立即换为";
+                    string timing=remaining>0 ? "，冷却剩余 "+remaining+" 秒" : "";
+                    button.ToolTip=reserved ? "已预约 "+label.Text+timing+"（点击取消预约）"
+                        : action+" "+label.Text+"  "+heroes.Title(id)+timing;
+                    System.Windows.Automation.AutomationProperties.SetName(button,action+label.Text+timing);
+                    return remaining>0;
                 };
-                refreshButtons[id]();
                 button.Click += async delegate { await engine.Swap(id); };
                 grid.Children.Insert(slot,button);
             }
-            if (previousReserved!=engine.Reserved)
-            {
-                if (refreshButtons.ContainsKey(previousReserved)) refreshButtons[previousReserved]();
-                previousReserved=engine.Reserved;
-                if (refreshButtons.ContainsKey(previousReserved)) refreshButtons[previousReserved]();
-            }
+            UpdateTimers(false);
+        }
+
+        internal void UpdateTimers(bool timerOnly)
+        {
+            bool running=engine.ReturnSeconds>0;
+            if (timerOnly && engine.ReturnState==ReturnStatus.Waiting) DescribeReturn();
+            foreach (var update in refreshButtons.Values) running |= update(timerOnly);
+            countdown.IsEnabled=running;
         }
     }
 }
