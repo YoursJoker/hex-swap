@@ -16,20 +16,20 @@ namespace HexSwap
         public const int DelayLimitMinMs = 0;
         public const int DelayLimitMaxMs = 1000;
 
-        public bool Mayhem { get; set; }
-        public bool Aram { get; set; }
+        public bool AutoAccept { get; set; }
+        public bool AutoReturn { get; set; }
         public bool Pinned { get; set; }
         public bool DelaySwap { get; set; }
         public int DelayMinMs { get; set; }
         public int DelayMaxMs { get; set; }
         public Options()
         {
-            Mayhem = true;
+            AutoAccept = true;
             DelaySwap = true;
             DelayMinMs = DefaultDelayMinMs;
             DelayMaxMs = DefaultDelayMaxMs;
         }
-        public bool Enabled(int queue) { return queue == 2400 ? Mayhem : queue == 450 && Aram; }
+        public bool CanAutoAccept(int queue) { return AutoAccept && Flow.IsSupportedQueue(queue); }
 
         public void Normalize()
         {
@@ -50,16 +50,25 @@ namespace HexSwap
             if (!File.Exists(file)) return new Options();
             try
             {
-                var options = new JavaScriptSerializer().Deserialize<Options>(File.ReadAllText(file));
-                if (options != null)
+                var serializer = new JavaScriptSerializer();
+                var values = serializer.Deserialize<Dictionary<string, object>>(File.ReadAllText(file));
+                if (values != null)
                 {
+                    // Keep any previously disabled queue opted out on upgrade.
+                    if (!values.ContainsKey("AutoAccept"))
+                    {
+                        object mayhem, aram;
+                        values["AutoAccept"] = values.TryGetValue("Mayhem", out mayhem) && Equals(mayhem, true) &&
+                            values.TryGetValue("Aram", out aram) && Equals(aram, true);
+                    }
+                    var options = serializer.ConvertToType<Options>(values);
                     options.Normalize();
                     return options;
                 }
             }
             catch (Exception) { }
             // Avoid accidentally enabling automation or immediate swap after a corrupt settings file.
-            return new Options { Mayhem = false, DelaySwap = true };
+            return new Options { AutoAccept = false, DelaySwap = true };
         }
 
         public void Save(string file)
@@ -81,6 +90,7 @@ namespace HexSwap
         const int AcceptDelayMinMs = 1200;
         const int AcceptDelayMaxMs = 2800;
         const int AcceptRetryBackoffMs = 1200;
+        const int ReturnDelayMs = 3000;
 
         readonly Func<IClient> discover;
         readonly Options settings;
@@ -99,7 +109,9 @@ namespace HexSwap
         bool stopped, accepted, accepting, initialPicksComplete, hasSwapped;
         int revision, attempts, reservationSeq;
         long retryAfterMs, lastSwapAtMs, nextWsAttemptMs = long.MinValue;
-        CancellationTokenSource reservationCts, acceptCts;
+        CancellationTokenSource reservationCts, acceptCts, returnCts;
+        long gameId;
+        long? lastReturnGameId;
         TaskCompletionSource<bool> waitingReservation;
         Selection pendingSelect;
 
@@ -111,7 +123,7 @@ namespace HexSwap
         public Action Changed = delegate {};
         public Action<string, bool> Log = delegate {};
         public Func<int, string> Name = id => "#" + id;
-        public bool Supported { get { return Queue == 450 || Queue == 2400; } }
+        public bool Supported { get { return Flow.IsSupportedQueue(Queue); } }
         public bool WaitingForInitialPicks { get { return Phase == "ChampSelect" && Supported && !initialPicksComplete; } }
 
         public Engine(Func<IClient> discover, Options settings)
@@ -168,6 +180,67 @@ namespace HexSwap
             attempts = 0;
             accepted = false;
             retryAfterMs = 0;
+        }
+
+        void SetFlow(Flow flow)
+        {
+            int queue = flow == null ? 0 : flow.QueueId();
+            string phase = flow == null ? "None" : flow.phase ?? "None";
+            long id = flow == null || flow.gameData == null ? 0 : flow.gameData.gameId;
+            if (queue != Queue || phase != Phase || id != gameId) CancelReturn();
+            Queue = queue;
+            Phase = phase;
+            gameId = id;
+            if (phase == "ChampSelect" || phase == "GameStart" || phase == "InProgress")
+                lastReturnGameId = null;
+        }
+
+        void CancelReturn()
+        {
+            var cts = returnCts;
+            returnCts = null;
+            if (cts != null) cts.Cancel();
+        }
+
+        internal async Task UpdateAutoReturn()
+        {
+            if (!settings.AutoReturn) { CancelReturn(); return; }
+            if (stopped || client == null || !Supported || Phase != "EndOfGame" || returnCts != null) return;
+            // If either snapshot lacks an ID, wait for a new match before re-arming.
+            if (lastReturnGameId.HasValue &&
+                (gameId == 0 || lastReturnGameId == 0 || lastReturnGameId == gameId)) return;
+
+            var cts = CancellationTokenSource.CreateLinkedTokenSource(stopCts.Token);
+            returnCts = cts;
+            try
+            {
+                Log("3 秒后自动返回房间", false);
+                await SafeDelay(ReturnDelayMs, cts.Token);
+                if (cts.IsCancellationRequested || !settings.AutoReturn) return;
+
+                // The player may already have left the results screen without a flow event.
+                var latest = await client.GameFlow();
+                if (cts.IsCancellationRequested || !settings.AutoReturn || latest == null ||
+                    latest.phase != "EndOfGame" || latest.QueueId() != Queue ||
+                    latest.gameData.gameId != gameId) return;
+
+                lastReturnGameId = gameId;
+                await client.PlayAgain();
+                if (!cts.IsCancellationRequested) Log("已请求返回房间", false);
+            }
+            catch (Exception)
+            {
+                if (!cts.IsCancellationRequested)
+                {
+                    lastReturnGameId = gameId;
+                    Log("自动返回房间失败，请在客户端手动返回", true);
+                }
+            }
+            finally
+            {
+                if (returnCts == cts) returnCts = null;
+                cts.Dispose();
+            }
         }
 
         static bool InitialPicksFinished(Selection select)
@@ -256,7 +329,7 @@ namespace HexSwap
 
         async Task MaybeAccept(int queue, ReadyCheck initialReady)
         {
-            if (stopped || accepting || !settings.Enabled(queue) || accepted ||
+            if (stopped || accepting || !settings.CanAutoAccept(queue) || accepted ||
                 attempts >= 2 || NowMs() < retryAfterMs)
                 return;
 
@@ -276,7 +349,7 @@ namespace HexSwap
                     try { await DelayAsync(waitMs, cts.Token); }
                     catch (OperationCanceledException) { return; }
                 }
-                if (stopped || cts.IsCancellationRequested || !settings.Enabled(queue)) return;
+                if (stopped || cts.IsCancellationRequested || !settings.CanAutoAccept(queue)) return;
 
                 // Revalidate ReadyCheck, GameFlow, queue and toggle after the human-like delay.
                 ReadyCheck latestReady = await client.Ready();
@@ -286,7 +359,7 @@ namespace HexSwap
 
                 Flow latestFlow = await client.GameFlow();
                 if (stopped || cts.IsCancellationRequested || latestFlow == null ||
-                    latestFlow.phase != "ReadyCheck" || latestFlow.QueueId() != queue || !settings.Enabled(queue))
+                    latestFlow.phase != "ReadyCheck" || latestFlow.QueueId() != queue || !settings.CanAutoAccept(queue))
                     return;
 
                 attempts++;
@@ -294,7 +367,7 @@ namespace HexSwap
                 {
                     await client.Accept();
                     accepted = true;
-                    Log("已自动接受" + (queue == 2400 ? "海克斯大乱斗" : "普通大乱斗"), false);
+                    Log("已自动接受对局", false);
                 }
                 catch (Exception ex)
                 {
@@ -318,12 +391,12 @@ namespace HexSwap
             {
                 await MaybeAccept(queue, initialReady);
                 if (!stopped && !accepted && attempts > 0 && attempts < 2 &&
-                    Phase == "ReadyCheck" && Queue == queue && settings.Enabled(queue))
+                    Phase == "ReadyCheck" && Queue == queue && settings.CanAutoAccept(queue))
                 {
                     long wait = retryAfterMs - NowMs();
                     if (wait > 0) await SafeDelay((int)Math.Min(wait, Int32.MaxValue), stopCts.Token);
                     if (!stopped && !accepted && attempts < 2 &&
-                        Phase == "ReadyCheck" && Queue == queue && settings.Enabled(queue))
+                        Phase == "ReadyCheck" && Queue == queue && settings.CanAutoAccept(queue))
                         await MaybeAccept(queue, null);
                 }
             }
@@ -337,16 +410,7 @@ namespace HexSwap
             if (ev.Kind == EventKind.Flow)
             {
                 Error = 0;
-                if (ev.Deleted || ev.Flow == null)
-                {
-                    Queue = 0;
-                    Phase = "None";
-                }
-                else
-                {
-                    Queue = ev.Flow.QueueId();
-                    Phase = ev.Flow.phase ?? "None";
-                }
+                SetFlow(ev.Deleted ? null : ev.Flow);
 
                 if (Phase != "ChampSelect" || !Supported)
                 {
@@ -365,6 +429,10 @@ namespace HexSwap
                 if (Phase == "ReadyCheck")
                 {
                     var _ = AcceptFromEvent(Queue, null);
+                }
+                else if (Phase == "EndOfGame")
+                {
+                    var _ = UpdateAutoReturn();
                 }
                 return;
             }
@@ -455,23 +523,24 @@ namespace HexSwap
                 int queue = flow == null ? 0 : flow.QueueId();
                 string phase = flow == null ? "None" : flow.phase ?? "None";
                 Selection select = null;
-                if (phase == "ChampSelect" && (queue == 2400 || queue == 450))
+                if (phase == "ChampSelect" && Flow.IsSupportedQueue(queue))
                     select = await client.Select();
                 if (stopped || serial != revision) return;
                 Error = 0;
-                Queue = queue;
-                Phase = phase;
+                SetFlow(flow);
                 pendingSelect = null;
                 SetRoster(select);
                 Changed();
                 if (phase == "ReadyCheck") await MaybeAccept(queue, null);
                 else ResetReadyCheck();
+                if (phase == "EndOfGame") await UpdateAutoReturn();
             }
             catch (Exception ex)
             {
                 if (stopped || serial != revision) return;
                 var failure = ex as ClientError;
                 Error = failure == null ? -6 : failure.Code;
+                CancelReturn();
                 Phase = "";
                 Queue = 0;
                 pendingSelect = null;

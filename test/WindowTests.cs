@@ -192,6 +192,24 @@ class WindowTests
                 app.SettingsFile=tempSettings;
                 try
                 {
+                    var autoAccept=(CheckBox)w.FindName("AutoAccept");
+                    CheckHit(w, autoAccept);
+                    Check(autoAccept.IsChecked==true && w.FindName("Mayhem")==null && w.FindName("Aram")==null);
+                    var acceptToggle=(IToggleProvider)new CheckBoxAutomationPeer(autoAccept);
+                    acceptToggle.Toggle();
+                    Check(!app.options.AutoAccept && !Options.Read(tempSettings).AutoAccept);
+                    var autoReturn=(CheckBox)w.FindName("AutoReturn");
+                    CheckHit(w, autoReturn);
+                    Check(autoReturn.IsChecked==false);
+                    var toggle=(IToggleProvider)new CheckBoxAutomationPeer(autoReturn);
+                    toggle.Toggle();
+                    Check(app.options.AutoReturn && Options.Read(tempSettings).AutoReturn && !app.options.AutoAccept);
+                    acceptToggle.Toggle();
+                    Check(app.options.AutoAccept && Options.Read(tempSettings).AutoAccept && app.options.AutoReturn);
+                    toggle.Toggle();
+                    Check(!app.options.AutoReturn && !Options.Read(tempSettings).AutoReturn);
+                    Console.WriteLine("PASS independent auto-accept and auto-return switches and persistence");
+
                     delayMin.Text="350";
                     delayMax.Text="150";
                     delayMax.RaiseEvent(new RoutedEventArgs(UIElement.LostFocusEvent));
@@ -263,10 +281,6 @@ class WindowTests
                 Check(app.engine.Current==81 && app.engine.Reserved==0 && app.engine.Pending==0);
                 Console.WriteLine("PASS WPF ready hero click bypasses configured reservation delay");
 
-                var aram=(CheckBox)w.FindName("Aram");
-                Check(aram.IsChecked==false && ((CheckBox)w.FindName("Mayhem")).IsChecked==true);
-                ((IToggleProvider)new CheckBoxAutomationPeer(aram)).Toggle();
-                Check(aram.IsChecked==true);
                 var pin=(Button)w.FindName("Pin");
                 pin.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
                 Check(w.Topmost);

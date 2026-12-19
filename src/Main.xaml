@@ -125,9 +125,10 @@
      </StackPanel>
      <Border Grid.Column="2" BorderThickness="1,0,0,0" BorderBrush="#344857" VerticalAlignment="Center" Padding="21,0,0,0">
       <StackPanel>
-       <TextBlock Foreground="{StaticResource Dim}" FontSize="12" Margin="0,0,0,4" Text="自动接受对局"/>
-       <CheckBox x:Name="Mayhem" Content="海克斯大乱斗"/>
-       <CheckBox x:Name="Aram" Content="普通大乱斗"/>
+       <CheckBox x:Name="AutoAccept" Content="自动接受对局" Margin="0,0,0,6"
+        ToolTip="海克斯大乱斗和普通大乱斗匹配成功后，自动接受对局。"/>
+       <CheckBox x:Name="AutoReturn" Content="自动返回房间"
+        ToolTip="两种大乱斗进入战绩结算页 3 秒后自动返回房间，不会自动开始匹配。"/>
       </StackPanel>
      </Border>
     </Grid>

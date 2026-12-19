@@ -15,8 +15,8 @@ using Path = System.IO.Path;
 
 [assembly: AssemblyTitle("海克斯秒换")]
 [assembly: AssemblyProduct("HexSwap")]
-[assembly: AssemblyVersion("1.1.3.0")]
-[assembly: AssemblyFileVersion("1.1.3.0")]
+[assembly: AssemblyVersion("1.2.0.0")]
+[assembly: AssemblyFileVersion("1.2.0.0")]
 
 namespace HexSwap
 {
@@ -100,20 +100,26 @@ namespace HexSwap
             ButtonOf("Pin").Click += delegate { options.Pinned=!options.Pinned; UpdatePin(); Save(); };
             ButtonOf("Help").Click += delegate { Help(); };
             UpdatePin();
-            foreach (string key in new[]{"Mayhem","Aram"})
-            {
-                var box = Find<CheckBox>(key);
-                string k = key;
-                box.IsChecked = k=="Mayhem" ? options.Mayhem : options.Aram;
-                RoutedEventHandler onToggle = delegate {
-                    bool on = box.IsChecked == true;
-                    if (k=="Mayhem") options.Mayhem = on; else options.Aram = on;
-                    Log(box.Content + (on ? "已开启自动接受" : "已关闭自动接受"),false);
-                    Save();
-                };
-                box.Checked += onToggle;
-                box.Unchecked += onToggle;
-            }
+            var autoAccept = Find<CheckBox>("AutoAccept");
+            autoAccept.IsChecked = options.AutoAccept;
+            RoutedEventHandler onAcceptToggle = delegate {
+                options.AutoAccept = autoAccept.IsChecked == true;
+                Log(options.AutoAccept ? "已开启自动接受对局" : "已关闭自动接受对局",false);
+                Save();
+                Render();
+            };
+            autoAccept.Checked += onAcceptToggle;
+            autoAccept.Unchecked += onAcceptToggle;
+            var autoReturn = Find<CheckBox>("AutoReturn");
+            autoReturn.IsChecked = options.AutoReturn;
+            RoutedEventHandler onReturnToggle = async delegate {
+                options.AutoReturn = autoReturn.IsChecked == true;
+                Log(options.AutoReturn ? "已开启自动返回房间" : "已关闭自动返回房间",false);
+                Save();
+                await engine.UpdateAutoReturn();
+            };
+            autoReturn.Checked += onReturnToggle;
+            autoReturn.Unchecked += onReturnToggle;
             var delaySwap = Find<CheckBox>("DelaySwap");
             delaySwap.IsChecked = options.DelaySwap;
             RoutedEventHandler onDelayToggle = delegate {
@@ -211,7 +217,8 @@ namespace HexSwap
         void Help()
         {
             MessageBox.Show(window,
-                "仅在海克斯大乱斗与普通大乱斗中工作。自动接受开关分别控制两种模式，最小化仍有效，关闭窗口即可停止。\n\n" +
+                "仅支持海克斯大乱斗与普通大乱斗。两种模式共用「自动接受对局」开关。最小化仍有效，关闭窗口即可停止。\n\n" +
+                "「自动返回房间」默认关闭。开启后，两种大乱斗进入战绩结算页 3 秒后会自动返回房间，不会自动开始匹配。等待期间关闭开关即可取消。\n\n" +
                 "开启「延迟换人」后，自己选完就能预约。即使我方 5 人已选完，也要等客户端确认初选阶段结束，首批候补英雄才统一开始 3 秒冷却。之后新上架的英雄单独计时。\n\n" +
                 "冷却已结束的英雄，点击立即换人。提前预约时，冷却结束后再等待附加延迟（默认 120~200 毫秒，范围 0~1000 毫秒）。上下限相等时使用固定延迟。再次点击同一英雄可取消预约。关闭开关后立即换人。两次请求至少间隔 1 秒。\n\n" +
                 "先在游戏里选择初始英雄，再点候补席头像。实际换人结果以客户端为准。\n\n" +
@@ -263,7 +270,7 @@ namespace HexSwap
                     if (engine.Current==0) phase="等待初选";
                 }
                 else if (engine.Phase=="ReadyCheck")
-                    Empty(phase,options.Enabled(engine.Queue) ? "请留意客户端的确认结果" : "当前队列未启用自动接受，请在游戏中确认");
+                    Empty(phase,options.CanAutoAccept(engine.Queue) ? "请留意客户端的确认结果" : "请在游戏中手动确认对局");
                 else if (!engine.Supported && (engine.Phase=="ChampSelect" || engine.Phase=="Matchmaking"))
                     Empty("当前队列未启用","仅支持海克斯大乱斗和普通大乱斗");
                 else Empty("等待大乱斗选人","进入选人阶段后，候补英雄会自动显示");

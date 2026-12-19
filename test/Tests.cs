@@ -13,10 +13,19 @@ using HexSwap;
 
 class Tests : Demo
 {
-    int accepts, swaps;
+    int accepts, swaps, returns;
+    bool failReturn;
     bool unavailable, failAccept, failAccept500, failSwap;
     Action onCheck;
     TaskCompletionSource<bool> pending;
+
+    public override Task PlayAgain()
+    {
+        returns++;
+        if (failReturn) throw new ClientError(409);
+        // Keep reporting EndOfGame until the client sends a new snapshot.
+        return Task.FromResult(true);
+    }
 
     public override Task Accept()
     {
@@ -243,7 +252,7 @@ class Tests : Demo
     {
         var evClient = new EventDemoClient();
         evClient.Session = new Flow { phase = "Lobby", gameData = new GameData { queue = new QueueInfo { id = 2400 } } };
-        var prefs = new Options { Mayhem = false };
+        var prefs = new Options { AutoAccept = false };
         long fakeNow = 1000;
         var pollDelays = new List<int>();
         TaskCompletionSource<bool> activeDelayGate = null;
@@ -454,7 +463,7 @@ class Tests : Demo
 
     async Task TestBenchCooldownReservationAndThrottle()
     {
-        var prefs = new Options { Mayhem = false, DelaySwap = true };
+        var prefs = new Options { AutoAccept = false, DelaySwap = true };
         long fakeNow = 10000;
         int lastRandMin = 0, lastRandMax = 0, forcedJitter = 165;
         var recordedDelays = new List<int>();
@@ -659,7 +668,7 @@ class Tests : Demo
 
     async Task TestAutoAcceptHumanDelayAndRevalidation()
     {
-        var prefs = new Options { Mayhem = true, Aram = false };
+        var prefs = new Options { AutoAccept = true };
         long fakeNow = 0;
         int randMin = 0, randMax = 0, delayRecorded = 0;
         Action duringDelay = null;
@@ -680,13 +689,13 @@ class Tests : Demo
             };
 
             // Toggle disabled during the random 1200-2800ms delay -> aborted
-            duringDelay = () => prefs.Mayhem = false;
+            duringDelay = () => prefs.AutoAccept = false;
             await app.Poll();
             Assert(randMin == 1200 && randMax == 2800 && delayRecorded == 1950 && accepts == 0,
                 "auto-accept waits 1200~2800ms and aborts if toggle disabled during delay");
 
             // ReadyCheck state changed during delay -> aborted
-            prefs.Mayhem = true;
+            prefs.AutoAccept = true;
             duringDelay = () => Check.state = "Completed";
             await app.Poll();
             Assert(accepts == 0, "auto-accept aborts if ReadyCheck ends during delay");
@@ -729,21 +738,108 @@ class Tests : Demo
         }
     }
 
+    static async Task TestAutoReturn()
+    {
+        var client = new Tests();
+        var prefs = new Options { AutoAccept = false };
+        var flow = client.Session;
+        var data = flow.gameData;
+        data.gameId = 5000000000L;
+        int waits = 0, errors = 0;
+        using (var app = new Engine(() => client, prefs))
+        {
+            app.Log = (text, error) => { if (error) errors++; };
+            app.DelayAsync = (ms, ct) => { waits++; return Task.FromResult(0); };
+            flow.phase = "EndOfGame";
+            await app.Poll();
+            Assert(!prefs.AutoReturn && waits == 0, "return is opt-in");
+            prefs.AutoReturn = true;
+            foreach (string phase in new[] { "InProgress", "WaitingForStats", "PreEndOfGame" })
+            {
+                flow.phase = phase;
+                await app.Poll();
+            }
+            flow.phase = "EndOfGame";
+            data.queue.id = 420;
+            await app.Poll();
+            data.queue.id = 2400;
+            data.isCustomGame = true;
+            await app.Poll();
+            data.isCustomGame = false;
+            Assert(waits == 0 && client.returns == 0, "skip pre-results, ranked and custom matches");
+
+            var ev = new ClientEvent { Kind = EventKind.Flow, Flow = flow };
+            var gate = new TaskCompletionSource<bool>();
+            app.DelayAsync = (ms, ct) => { waits++; return gate.Task; };
+            app.HandleEvent(ev);
+            app.HandleEvent(ev);
+            Assert(waits == 1 && client.returns == 0, "duplicate results share a single wait");
+            prefs.AutoReturn = false;
+            await app.UpdateAutoReturn();
+            prefs.AutoReturn = true;
+            gate.SetResult(true);
+            Assert(client.returns == 0, "turning off cancels the pending return");
+
+            app.DelayAsync = (ms, ct) => { flow.phase = "Lobby"; return Task.FromResult(0); };
+            await app.Poll();
+            Assert(client.returns == 0, "manual return without a flow event is respected");
+            flow.phase = "EndOfGame";
+            app.DelayAsync = (ms, ct) => { data.gameId++; return Task.FromResult(0); };
+            await app.Poll();
+            Assert(client.returns == 0, "a different game invalidates the previous request");
+
+            int delay = 0;
+            app.DelayAsync = (ms, ct) => { delay = ms; return Task.FromResult(0); };
+            app.HandleEvent(ev);
+            Assert(delay == 3000 && client.returns == 1, "WS returns after 3s with auto-accept disabled");
+            app.HandleEvent(new ClientEvent { Kind = EventKind.Flow, Deleted = true });
+            await app.Poll();
+            data.gameId = 0;
+            await app.Poll();
+            Assert(client.returns == 1, "same results after reconnect cannot duplicate a return");
+            data.queue.id = 450;
+            flow.phase = "InProgress";
+            await app.Poll();
+            flow.phase = "EndOfGame";
+            await app.Poll();
+            await app.Poll();
+            Assert(client.returns == 2, "polling returns once for regular ARAM without a game ID");
+            flow.phase = "InProgress";
+            await app.Poll();
+            flow.phase = "EndOfGame";
+            client.failReturn = true;
+            await app.Poll();
+            await app.Poll();
+            Assert(client.returns == 3 && errors == 1 && app.Error == 0,
+                "new match re-arms return and a rejected request logs once without disconnecting");
+
+            flow.phase = "InProgress";
+            await app.Poll();
+            flow.phase = "EndOfGame";
+            app.DelayAsync = (ms, ct) => Task.Delay(Timeout.Infinite, ct);
+            var waiting = app.Poll();
+            app.HandleEvent(new ClientEvent { Kind = EventKind.Flow, Flow = new Flow { phase = "Lobby" } });
+            Assert(await Task.WhenAny(waiting, Task.Delay(1000)) == waiting && client.returns == 3,
+                "leaving results via WS cancels the polling delay");
+        }
+    }
+
     async Task Run()
     {
         var prefs = new Options();
-        Assert(prefs.Mayhem && !prefs.Aram && prefs.DelaySwap &&
+        Assert(prefs.AutoAccept && prefs.DelaySwap &&
             prefs.DelayMinMs == 120 && prefs.DelayMaxMs == 200,
             "defaults include DelaySwap=true and DelayMinMs/DelayMaxMs=120/200");
         var config = Path.GetTempFileName();
         try
         {
+            prefs.AutoAccept = false;
             prefs.DelaySwap = false;
             prefs.DelayMinMs = 80;
             prefs.DelayMaxMs = 260;
             prefs.Save(config);
             var saved = Options.Read(config);
-            Assert(saved.Mayhem && !saved.Aram && !saved.DelaySwap &&
+            Assert(!saved.AutoAccept && !saved.DelaySwap &&
                 saved.DelayMinMs == 80 && saved.DelayMaxMs == 260,
                 "save and reload DelaySwap and custom DelayMinMs/DelayMaxMs");
 
@@ -761,13 +857,26 @@ class Tests : Demo
             // Legacy settings.json without DelaySwap/DelayMinMs/DelayMaxMs defaults cleanly
             File.WriteAllText(config, "{\"Mayhem\":true,\"Aram\":true,\"Pinned\":true}");
             var legacy = Options.Read(config);
-            Assert(legacy.Mayhem && legacy.Aram && legacy.Pinned && legacy.DelaySwap &&
+            Assert(legacy.AutoAccept && legacy.Pinned && legacy.DelaySwap && !legacy.AutoReturn &&
                 legacy.DelayMinMs == 120 && legacy.DelayMaxMs == 200,
                 "legacy settings without delay fields default to true and 120/200");
+            foreach (var pair in new[] { new { Mayhem=true, Aram=false }, new { Mayhem=false, Aram=true },
+                new { Mayhem=false, Aram=false } })
+            {
+                File.WriteAllText(config, new JavaScriptSerializer().Serialize(pair));
+                Assert(!Options.Read(config).AutoAccept, "legacy disabled queue keeps shared auto-accept off");
+            }
+            File.WriteAllText(config, "{\"AutoAccept\":true,\"Mayhem\":false,\"Aram\":false,\"AutoReturn\":true}");
+            var migrated = Options.Read(config);
+            Assert(migrated.AutoAccept && migrated.AutoReturn, "shared switch overrides legacy fields");
+            migrated.Save(config);
+            string json = File.ReadAllText(config);
+            Assert(json.Contains("AutoAccept") && !json.Contains("Mayhem") && !json.Contains("Aram"),
+                "saved settings only contain the shared accept switch");
 
             File.WriteAllText(config, "{");
             var corrupt = Options.Read(config);
-            Assert(!corrupt.Mayhem && corrupt.DelaySwap &&
+            Assert(!corrupt.AutoAccept && corrupt.DelaySwap && !corrupt.AutoReturn &&
                 corrupt.DelayMinMs == 120 && corrupt.DelayMaxMs == 200,
                 "corrupt config fails closed with DelaySwap=true and 120/200");
         }
@@ -782,27 +891,32 @@ class Tests : Demo
             app.DelayAsync = (ms, ct) => { fakeNow += ms; return Task.FromResult(0); };
 
             Session.phase = "ReadyCheck";
+            prefs.AutoAccept = false;
+            queue.id = 2400; await app.Poll();
             queue.id = 450; await app.Poll();
-            Assert(accepts == 0, "regular ARAM off");
+            Assert(accepts == 0, "shared switch disables both ARAM queues");
+            prefs.AutoAccept = true;
+            Session.gameData.isCustomGame = true; await app.Poll();
+            Session.gameData.isCustomGame = false;
             queue.id = 420; await app.Poll();
             queue.id = 0; await app.Poll();
-            Assert(accepts == 0, "ranked and unknown ignored");
+            Assert(accepts == 0, "custom, ranked and unknown ignored");
             queue.id = 2400;
             Check.playerResponse = "Accepted"; await app.Poll();
             Check.playerResponse = "Declined"; await app.Poll();
             Check.playerResponse = "None"; Check.state = "Completed"; await app.Poll();
             Assert(accepts == 0, "previous responses and ended checks ignored");
             Check.state = "InProgress";
-            onCheck = () => prefs.Mayhem = false; await app.Poll();
-            prefs.Mayhem = true; onCheck = () => queue.id = 450; await app.Poll();
+            onCheck = () => prefs.AutoAccept = false; await app.Poll();
+            prefs.AutoAccept = true; onCheck = () => queue.id = 450; await app.Poll();
             Assert(accepts == 0, "queue or switch changed while waiting");
             queue.id = 2400; onCheck = null;
             await app.Poll(); await app.Poll();
             Assert(accepts == 1, "mayhem accepted once");
             Session.phase = "Matchmaking"; await app.Poll();
-            Session.phase = "ReadyCheck"; queue.id = 450; prefs.Aram = true;
+            Session.phase = "ReadyCheck"; queue.id = 450;
             await app.Poll();
-            Assert(accepts == 2, "regular opt-in on next match");
+            Assert(accepts == 2, "same switch accepts regular ARAM on the next match");
             Session.phase = "Matchmaking"; await app.Poll();
             Session.phase = "ReadyCheck"; failAccept = true;
             await app.Poll(); await app.Poll();
@@ -836,6 +950,7 @@ class Tests : Demo
         await TestInitialPicks();
         await TestBenchCooldownReservationAndThrottle();
         await TestAutoAcceptHumanDelayAndRevalidation();
+        await TestAutoReturn();
     }
 
     static void Main(string[] args)
@@ -850,13 +965,16 @@ class Tests : Demo
                     Assert(entry.id == 103 && entry.description == "阿狸", "HTTPS localized champion summary");
                     var png = client.Icon(entry.id).GetAwaiter().GetResult();
                     Assert(png.Length > 1000 && png[0] == 137, "HTTPS champion PNG");
-                    var engine = new Engine(() => client, new Options());
+                    var engine = new Engine(() => client, new Options { AutoReturn = true });
                     engine.Poll().GetAwaiter().GetResult();
                     Assert(engine.Error == 0 && engine.Phase == "ReadyCheck", "HTTPS ready check");
                     engine.Poll().GetAwaiter().GetResult();
                     Assert(engine.Bench.Length == 1 && engine.Current == 103, "HTTPS roster");
                     Assert(!engine.WaitingForInitialPicks, "HTTPS snapshot confirms finalization");
                     Assert(engine.Swap(81).GetAwaiter().GetResult(), "HTTPS swap and verify");
+                    engine.Poll().GetAwaiter().GetResult();
+                    engine.Poll().GetAwaiter().GetResult();
+                    Assert(engine.Phase == "Lobby", "HTTPS return to lobby");
                 }
             }
             catch (Exception e)

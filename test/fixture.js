@@ -17,6 +17,7 @@ fs.unlinkSync(certFile)
 fs.rmdirSync(folder)
 let accepted = false
 let current = 103
+let returned = false
 server.on('tlsClientError',e => console.error(e.message))
 const requests = []
 server.on('request',(req,res)=>{
@@ -30,8 +31,15 @@ server.on('request',(req,res)=>{
     case 'GET /lol-game-data/assets/v1/champion-icons/103.png':
       res.setHeader('Content-Type','image/png')
       return res.end(fs.readFileSync('ui/icons/103.png'))
-    case 'GET /lol-gameflow/v1/session':
-      return res.end(JSON.stringify({phase:accepted?'ChampSelect':'ReadyCheck',gameData:{queue:{id:2400}}}))
+    case 'GET /lol-gameflow/v1/session': {
+      const phase = returned ? 'Lobby' : current === 81 ? 'EndOfGame' : accepted ? 'ChampSelect' : 'ReadyCheck'
+      return res.end(JSON.stringify({phase,gameData:{queue:{id:2400},gameId:5000000000}}))
+    }
+    case 'POST /lol-lobby/v2/play-again':
+      assert.equal(current,81)
+      assert.equal(returned,false)
+      returned=true
+      break
     case 'GET /lol-matchmaking/v1/ready-check':
       return res.end(JSON.stringify({state:'InProgress',playerResponse:'None'}))
     case 'POST /lol-matchmaking/v1/ready-check/accept':
@@ -62,5 +70,6 @@ server.listen(0,'127.0.0.1',()=>{
     assert.equal(code,0)
     assert.equal(current,81)
     assert.equal(accepted,true)
+    assert.equal(returned,true)
   })
 })

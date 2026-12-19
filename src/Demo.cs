@@ -29,6 +29,11 @@ namespace HexSwap
         }
         public virtual Task<ReadyCheck> Ready() { return Task.FromResult(Check); }
         public virtual Task Accept() { return Task.FromResult(true); }
+        public virtual Task PlayAgain()
+        {
+            Session.phase = "Lobby";
+            return Task.FromResult(true);
+        }
         public void Dispose() {}
     }
 }

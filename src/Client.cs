@@ -21,6 +21,7 @@ namespace HexSwap
     public class QueueInfo { public int id { get; set; } }
     public class GameData
     {
+        public long gameId { get; set; }
         public QueueInfo queue { get; set; }
         public int queueId { get; set; }
         public bool isCustomGame { get; set; }
@@ -29,6 +30,7 @@ namespace HexSwap
     {
         public string phase { get; set; }
         public GameData gameData { get; set; }
+        public static bool IsSupportedQueue(int id) { return id == 2400 || id == 450; }
         public int QueueId()
         {
             if (gameData == null || gameData.isCustomGame) return 0;
@@ -93,6 +95,7 @@ namespace HexSwap
         Task<Selection> Select();
         Task<ReadyCheck> Ready();
         Task Accept();
+        Task PlayAgain();
         Task Swap(int id);
     }
 
@@ -441,6 +444,7 @@ namespace HexSwap
         public Task<Selection> Select() { return Get<Selection>(ChampPath); }
         public Task<ReadyCheck> Ready() { return Get<ReadyCheck>(ReadyPath); }
         public Task Accept() { return Post(ReadyPath + "/accept"); }
+        public Task PlayAgain() { return Post("/lol-lobby/v2/play-again"); }
         public Task Swap(int id)
         {
             if (id <= 0) throw new ArgumentOutOfRangeException("id");
