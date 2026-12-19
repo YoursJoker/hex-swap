@@ -4,7 +4,7 @@ const fs = require('node:fs')
 const https = require('node:https')
 const assert = require('node:assert/strict')
 const path = require('node:path')
-const openssl = process.argv[2] ?? 'openssl'
+const openssl = process.argv.slice(2).find(arg=>arg!=='--reject-early') ?? 'openssl'
 const folder = fs.mkdtempSync(path.join(require('node:os').tmpdir(),'HexSwap-'))
 const certFile = path.join(folder,'cert.pem')
 const keyFile = path.join(folder,'key.pem')
@@ -18,6 +18,7 @@ fs.rmdirSync(folder)
 let accepted = false
 let current = 103
 let returned = false
+let rejectEarly = process.argv.includes('--reject-early')
 server.on('tlsClientError',e => console.error(e.message))
 const requests = []
 server.on('request',(req,res)=>{
@@ -32,12 +33,18 @@ server.on('request',(req,res)=>{
       res.setHeader('Content-Type','image/png')
       return res.end(fs.readFileSync('ui/icons/103.png'))
     case 'GET /lol-gameflow/v1/session': {
-      const phase = returned ? 'Lobby' : current === 81 ? 'EndOfGame' : accepted ? 'ChampSelect' : 'ReadyCheck'
+      const postGame = rejectEarly ? 'PreEndOfGame' : 'EndOfGame'
+      const phase = returned ? 'Lobby' : current === 81 ? postGame : accepted ? 'ChampSelect' : 'ReadyCheck'
       return res.end(JSON.stringify({phase,gameData:{queue:{id:2400},gameId:5000000000}}))
     }
     case 'POST /lol-lobby/v2/play-again':
       assert.equal(current,81)
       assert.equal(returned,false)
+      if (rejectEarly) {
+        rejectEarly=false
+        res.writeHead(409)
+        return res.end()
+      }
       returned=true
       break
     case 'GET /lol-matchmaking/v1/ready-check':
@@ -71,5 +78,7 @@ server.listen(0,'127.0.0.1',()=>{
     assert.equal(current,81)
     assert.equal(accepted,true)
     assert.equal(returned,true)
+    assert.equal(requests.filter(route=>route==='POST /lol-lobby/v2/play-again').length,
+      process.argv.includes('--reject-early') ? 2 : 1)
   })
 })

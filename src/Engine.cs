@@ -81,7 +81,7 @@ namespace HexSwap
         }
     }
 
-    internal enum ReturnStatus { Idle, Waiting, Sending, Requested, Failed }
+    internal enum ReturnStatus { Idle, Waiting, Sending, AwaitingResults, Requested, Failed }
 
     // UI operations and continuations run on the dispatcher. Only discovery and I/O leave it.
     internal sealed class Engine : IDisposable
@@ -204,12 +204,18 @@ namespace HexSwap
                 await AcceptFromEvent(Queue, null);
         }
 
+        static bool IsReturnPhase(string phase)
+        {
+            return phase == "PreEndOfGame" || phase == "EndOfGame";
+        }
+
         void SetFlow(Flow flow)
         {
             int queue = flow == null ? 0 : flow.QueueId();
             string phase = flow == null ? "None" : flow.phase ?? "None";
             long id = flow == null || flow.gameData == null ? 0 : flow.gameData.gameId;
-            if (queue != Queue || phase != Phase || id != gameId)
+            // Honor and results share the same deadline for this match.
+            if (queue != Queue || id != gameId || !IsReturnPhase(phase))
             {
                 CancelReturn();
                 ReturnState = ReturnStatus.Idle;
@@ -239,14 +245,16 @@ namespace HexSwap
         {
             if (!settings.AutoReturn)
             {
-                if (ReturnState == ReturnStatus.Waiting)
+                if (ReturnState == ReturnStatus.Waiting || ReturnState == ReturnStatus.AwaitingResults)
                 {
                     CancelReturn();
                     SetReturnState(ReturnStatus.Idle);
                 }
                 return;
             }
-            if (stopped || client == null || !Supported || Phase != "EndOfGame" || returnCts != null) return;
+            if (stopped || client == null || !Supported || !IsReturnPhase(Phase) || returnCts != null) return;
+            bool retry = ReturnState == ReturnStatus.AwaitingResults;
+            if (retry && Phase != "EndOfGame") return;
             // If either snapshot lacks an ID, wait for a new match before re-arming.
             if (lastReturnGameId.HasValue &&
                 (gameId == 0 || lastReturnGameId == 0 || lastReturnGameId == gameId)) return;
@@ -255,26 +263,17 @@ namespace HexSwap
             returnCts = cts;
             try
             {
-                returnAtMs = NowMs() + ReturnDelayMs;
-                SetReturnState(ReturnStatus.Waiting);
-                Log("3 秒后自动返回房间", false);
-                await SafeDelay(ReturnDelayMs, cts.Token);
-                if (cts.IsCancellationRequested || !settings.AutoReturn) return;
-
-                // The player may already have left the results screen without a flow event.
-                var latest = await client.GameFlow();
-                if (cts.IsCancellationRequested || !settings.AutoReturn || latest == null ||
-                    latest.phase != "EndOfGame" || latest.QueueId() != Queue ||
-                    latest.gameData.gameId != gameId) return;
-
-                lastReturnGameId = gameId;
-                SetReturnState(ReturnStatus.Sending);
-                await client.PlayAgain();
-                if (!cts.IsCancellationRequested)
+                if (!retry)
                 {
-                    SetReturnState(ReturnStatus.Requested);
-                    Log("已请求返回房间", false);
+                    returnAtMs = NowMs() + ReturnDelayMs;
+                    SetReturnState(ReturnStatus.Waiting);
+                    Log("3 秒后自动返回房间", false);
+                    await SafeDelay(ReturnDelayMs, cts.Token);
                 }
+                await RequestReturn(cts.Token, retry);
+                // The results event can arrive while the early POST is still in flight.
+                if (!retry && ReturnState == ReturnStatus.AwaitingResults && Phase == "EndOfGame")
+                    await RequestReturn(cts.Token, true);
             }
             catch (Exception)
             {
@@ -294,6 +293,33 @@ namespace HexSwap
                 }
                 cts.Dispose();
             }
+        }
+
+        async Task RequestReturn(CancellationToken token, bool resultsOnly)
+        {
+            if (token.IsCancellationRequested || !settings.AutoReturn) return;
+            // The player may already have returned manually without a flow event.
+            var latest = await client.GameFlow();
+            if (token.IsCancellationRequested || !settings.AutoReturn || latest == null ||
+                !IsReturnPhase(latest.phase) || latest.QueueId() != Queue ||
+                latest.gameData.gameId != gameId || (resultsOnly && latest.phase != "EndOfGame")) return;
+
+            bool early = latest.phase == "PreEndOfGame";
+            lastReturnGameId = gameId;
+            SetReturnState(ReturnStatus.Sending);
+            try { await client.PlayAgain(); }
+            catch (ClientError)
+            {
+                if (token.IsCancellationRequested) return;
+                if (!early) throw;
+                lastReturnGameId = null;
+                SetReturnState(settings.AutoReturn ? ReturnStatus.AwaitingResults : ReturnStatus.Idle);
+                if (settings.AutoReturn) Log("暂时无法回房，进入战绩页后重试", false);
+                return;
+            }
+            if (token.IsCancellationRequested) return;
+            SetReturnState(ReturnStatus.Requested);
+            Log("已请求返回房间", false);
         }
 
         static bool InitialPicksFinished(Selection select)
@@ -492,7 +518,7 @@ namespace HexSwap
                 {
                     var _ = AcceptFromEvent(Queue, null);
                 }
-                else if (Phase == "EndOfGame")
+                else if (IsReturnPhase(Phase))
                 {
                     var _ = UpdateAutoReturn();
                 }
@@ -598,7 +624,7 @@ namespace HexSwap
                 Changed();
                 if (phase == "ReadyCheck") await MaybeAccept(queue, null);
                 else ResetReadyCheck();
-                if (phase == "EndOfGame") await UpdateAutoReturn();
+                if (IsReturnPhase(phase)) await UpdateAutoReturn();
             }
             catch (Exception ex)
             {

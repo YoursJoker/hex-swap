@@ -15,6 +15,7 @@ class Tests : Demo
 {
     int accepts, swaps, returns;
     bool failReturn;
+    TaskCompletionSource<bool> pendingReturn;
     bool unavailable, failAccept, failAccept500, failSwap;
     Action onCheck;
     TaskCompletionSource<bool> pending;
@@ -22,6 +23,7 @@ class Tests : Demo
     public override Task PlayAgain()
     {
         returns++;
+        if (pendingReturn != null) return pendingReturn.Task;
         if (failReturn) throw new ClientError(409);
         // Keep reporting EndOfGame until the client sends a new snapshot.
         return Task.FromResult(true);
@@ -777,6 +779,76 @@ class Tests : Demo
         }
     }
 
+    static async Task TestEarlyReturn()
+    {
+        var client = new Tests();
+        var prefs = new Options { AutoReturn = true };
+        var flow = client.Session;
+        flow.phase = "WaitingForStats";
+        flow.gameData.gameId = 5000000000L;
+        var ev = new ClientEvent { Kind = EventKind.Flow, Flow = flow };
+        int waits = 0;
+        using (var app = new Engine(() => client, prefs))
+        {
+            app.NowMs = () => 0;
+            var gate = new TaskCompletionSource<bool>();
+            await app.Poll();
+            app.DelayAsync = (ms, ct) => { waits++; return gate.Task; };
+            flow.phase = "PreEndOfGame";
+            app.HandleEvent(ev);
+            Assert(waits == 1 && app.ReturnSeconds == 3, "countdown starts on honor screen");
+            gate.SetResult(true);
+            Assert(client.returns == 1, "honor screen lasting over 3s triggers early return");
+            flow.phase = "EndOfGame";
+            app.HandleEvent(ev);
+            Assert(waits == 1 && client.returns == 1, "results do not repeat an accepted early request");
+
+            flow.gameData.gameId++;
+            flow.gameData.queue.id = 450;
+            flow.phase = "PreEndOfGame";
+            gate = new TaskCompletionSource<bool>();
+            app.HandleEvent(ev);
+            flow.phase = "EndOfGame";
+            app.HandleEvent(ev);
+            gate.SetResult(true);
+            Assert(waits == 2 && client.returns == 2, "honor and results share one countdown");
+
+            flow.gameData.gameId++;
+            client.failReturn = true;
+            flow.phase = "PreEndOfGame";
+            await app.Poll();
+            await app.Poll();
+            Assert(waits == 3 && client.returns == 3, "no repeated attempts while waiting for results");
+            client.failReturn = false;
+            flow.phase = "EndOfGame";
+            await app.Poll();
+            await app.Poll();
+            Assert(waits == 3 && client.returns == 4, "rejected early return retries once without another delay");
+
+            flow.gameData.gameId++;
+            flow.phase = "PreEndOfGame";
+            client.pendingReturn = new TaskCompletionSource<bool>();
+            var waiting = app.Poll();
+            flow.phase = "EndOfGame";
+            app.HandleEvent(ev);
+            var pending = client.pendingReturn;
+            client.pendingReturn = null;
+            pending.SetException(new ClientError(409));
+            await waiting;
+            Assert(waits == 4 && client.returns == 6, "results event during the rejected request is honored");
+
+            flow.gameData.gameId++;
+            flow.phase = "PreEndOfGame";
+            client.failReturn = true;
+            await app.Poll();
+            prefs.AutoReturn = false;
+            await app.UpdateAutoReturn();
+            flow.phase = "EndOfGame";
+            await app.Poll();
+            Assert(client.returns == 7 && app.ReturnState == ReturnStatus.Idle, "disable cancels deferred retry");
+        }
+    }
+
     static async Task TestAutoReturn()
     {
         var client = new Tests();
@@ -793,19 +865,20 @@ class Tests : Demo
             await app.Poll();
             Assert(!prefs.AutoReturn && waits == 0, "return is opt-in");
             prefs.AutoReturn = true;
-            foreach (string phase in new[] { "InProgress", "WaitingForStats", "PreEndOfGame" })
+            foreach (string phase in new[] { "InProgress", "WaitingForStats" })
             {
                 flow.phase = phase;
                 await app.Poll();
             }
-            flow.phase = "EndOfGame";
+            flow.phase = "PreEndOfGame";
             data.queue.id = 420;
             await app.Poll();
             data.queue.id = 2400;
             data.isCustomGame = true;
             await app.Poll();
             data.isCustomGame = false;
-            Assert(waits == 0 && client.returns == 0, "skip pre-results, ranked and custom matches");
+            Assert(waits == 0 && client.returns == 0, "skip live play, pending stats, ranked and custom matches");
+            flow.phase = "EndOfGame";
 
             var ev = new ClientEvent { Kind = EventKind.Flow, Flow = flow };
             var gate = new TaskCompletionSource<bool>();
@@ -991,6 +1064,7 @@ class Tests : Demo
         await TestAutoAcceptHumanDelayAndRevalidation();
         await TestLiveAcceptToggle();
         await TestAutoReturn();
+        await TestEarlyReturn();
     }
 
     static void Main(string[] args)
@@ -1013,6 +1087,8 @@ class Tests : Demo
                     Assert(!engine.WaitingForInitialPicks, "HTTPS snapshot confirms finalization");
                     Assert(engine.Swap(81).GetAwaiter().GetResult(), "HTTPS swap and verify");
                     engine.Poll().GetAwaiter().GetResult();
+                    if (engine.ReturnState == ReturnStatus.AwaitingResults)
+                        engine.Poll().GetAwaiter().GetResult();
                     engine.Poll().GetAwaiter().GetResult();
                     Assert(engine.Phase == "Lobby", "HTTPS return to lobby");
                 }

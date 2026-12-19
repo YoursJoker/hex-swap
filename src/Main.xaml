@@ -171,7 +171,7 @@
        <CheckBox x:Name="AutoAccept" Content="自动接受对局" Margin="0,0,0,6"
         ToolTip="海克斯大乱斗和普通大乱斗匹配成功后，自动接受对局。"/>
        <CheckBox x:Name="AutoReturn" Content="自动返回房间"
-        ToolTip="两种大乱斗进入战绩结算页 3 秒后自动返回房间，不会自动开始匹配。"/>
+        ToolTip="进入点赞页或战绩页 3 秒后尝试回房，可能跳过点赞，不会自动开始匹配。"/>
       </StackPanel>
      </Border>
     </Grid>

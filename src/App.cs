@@ -16,8 +16,8 @@ using Path = System.IO.Path;
 
 [assembly: AssemblyTitle("海克斯秒换")]
 [assembly: AssemblyProduct("HexSwap")]
-[assembly: AssemblyVersion("1.2.1.0")]
-[assembly: AssemblyFileVersion("1.2.1.0")]
+[assembly: AssemblyVersion("1.2.2.0")]
+[assembly: AssemblyFileVersion("1.2.2.0")]
 
 namespace HexSwap
 {
@@ -284,7 +284,7 @@ namespace HexSwap
         {
             MessageBox.Show(window,
                 "仅支持海克斯大乱斗与普通大乱斗。两种模式共用「自动接受对局」开关。最小化仍有效，关闭窗口即可停止。\n\n" +
-                "「自动返回房间」默认关闭。开启后，两种大乱斗进入战绩结算页 3 秒后会自动返回房间，不会自动开始匹配。等待期间关闭开关即可取消。\n\n" +
+                "「自动返回房间」默认关闭。开启后，两种大乱斗从点赞页开始倒计时，3 秒后尝试回房，可能跳过点赞。没有点赞页时从战绩页开始。等待期间可关闭开关取消，不会自动开始匹配。\n\n" +
                 "开启「延迟换人」后，自己选完就能预约。即使我方 5 人已选完，也要等客户端确认初选阶段结束，首批候补英雄才统一开始 3 秒冷却。之后新上架的英雄单独计时。\n\n" +
                 "头像右下角显示剩余冷却秒数。冷却结束后点击立即换人。提前预约会在冷却后增加附加延迟（默认 120~200 毫秒，范围 0~1000 毫秒）。按回车或离开两个输入框保存。上下限相等时使用固定延迟。再次点击同一英雄可取消预约。关闭「延迟换人」后点击立即换人。两次请求至少间隔 1 秒。\n\n" +
                 "先在游戏里选择初始英雄，再点候补席头像。实际换人结果以客户端为准。\n\n" +
@@ -311,9 +311,13 @@ namespace HexSwap
                         "关闭「自动返回房间」可取消本次返回");
                     break;
                 case ReturnStatus.Sending: Empty("正在请求返回房间…","请稍候"); break;
+                case ReturnStatus.AwaitingResults: Empty("等待战绩页重试回房","关闭「自动返回房间」可取消重试"); break;
                 case ReturnStatus.Requested: Empty("已请求返回房间","请在客户端确认返回结果"); break;
                 case ReturnStatus.Failed: Empty("自动返回房间失败","请在客户端手动返回房间"); break;
-                default: Empty("战绩结算","可在客户端查看战绩或手动返回房间"); break;
+                default:
+                    if (engine.Phase=="PreEndOfGame") Empty("等待战绩结算","请在客户端查看结算结果");
+                    else Empty("战绩结算","可在客户端查看战绩或手动返回房间");
+                    break;
             }
         }
 
@@ -361,13 +365,13 @@ namespace HexSwap
                         Empty("正在自动确认…","请留意客户端的确认结果");
                     else Empty("请在客户端确认对局","若已确认，请等待其他玩家");
                 }
-                else if (engine.Phase=="EndOfGame") DescribeReturn();
-                else if (engine.Phase=="PreEndOfGame" || engine.Phase=="WaitingForStats")
+                else if (engine.Phase=="PreEndOfGame" || engine.Phase=="EndOfGame") DescribeReturn();
+                else if (engine.Phase=="WaitingForStats")
                     Empty("等待战绩结算",engine.Supported && options.AutoReturn
-                        ? "进入战绩结算页 3 秒后自动返回房间" : "请在客户端查看结算结果");
+                        ? "进入点赞页或战绩页后开始回房倒计时" : "请在客户端查看结算结果");
                 else if (engine.Phase=="InProgress" || engine.Phase=="GameStart" || engine.Phase=="Reconnect")
                     Empty("候补席已关闭",engine.Supported && options.AutoReturn
-                        ? "赛后进入战绩结算页将自动返回房间" : "下一局选人时会自动显示候补英雄");
+                        ? "赛后将自动回房，可能跳过点赞" : "下一局选人时会自动显示候补英雄");
                 else if (!engine.Supported && (engine.Phase=="ChampSelect" || engine.Phase=="Matchmaking"))
                     Empty("当前队列未启用","仅支持海克斯大乱斗和普通大乱斗");
                 else if (engine.Phase=="Lobby" && engine.Supported)
